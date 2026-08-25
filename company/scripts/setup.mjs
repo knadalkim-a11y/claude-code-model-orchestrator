@@ -84,29 +84,40 @@ export function prepareSetup(options, env = process.env) {
 }
 
 export function writeSetupConfig(output, config, options = {}) {
-  const configDirectory = path.dirname(output);
+  const absoluteOutput = path.resolve(output);
+  const configDirectory = path.dirname(absoluteOutput);
+  const canonicalDirectory = canonicalizePotentialDirectory(configDirectory);
+  const canonicalOutput = path.join(canonicalDirectory, path.basename(absoluteOutput));
+  const canonicalProjectRoot = fs.realpathSync(projectRoot);
+  if (pathIsWithin(canonicalProjectRoot, canonicalOutput)) {
+    throw new CompanyConfigError(
+      "CCR bootstrap config contains resolved endpoint/model identifiers and must be written outside this public checkout."
+    );
+  }
   const sqliteConfig = path.join(configDirectory, "config.sqlite");
   if (fs.existsSync(sqliteConfig)) {
     throw new CompanyConfigError(
       "CCR SQLite configuration already exists. Setup will not overwrite it; use a fresh CCR config directory or import the generated company settings manually."
     );
   }
-  if (fs.existsSync(output) && !options.force) {
+  if (fs.existsSync(absoluteOutput) && !options.force) {
     throw new CompanyConfigError("CCR config already exists. Re-run with --force only after reviewing that file.");
   }
 
-  fs.mkdirSync(configDirectory, { mode: 0o700, recursive: true });
-  try {
-    fs.chmodSync(configDirectory, 0o700);
-  } catch {
-    // Some filesystems do not implement POSIX permission bits.
+  const createdDirectory = fs.mkdirSync(configDirectory, { mode: 0o700, recursive: true });
+  if (createdDirectory !== undefined) {
+    try {
+      fs.chmodSync(configDirectory, 0o700);
+    } catch {
+      // Some filesystems do not implement POSIX permission bits.
+    }
   }
-  const temporary = `${output}.company-${process.pid}.tmp`;
+  const temporary = `${absoluteOutput}.company-${process.pid}.tmp`;
   try {
     fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(temporary, output);
+    fs.renameSync(temporary, absoluteOutput);
     try {
-      fs.chmodSync(output, 0o600);
+      fs.chmodSync(absoluteOutput, 0o600);
     } catch {
       // Some filesystems do not implement POSIX permission bits.
     }
@@ -118,6 +129,35 @@ export function writeSetupConfig(output, config, options = {}) {
     }
     throw error;
   }
+}
+
+function canonicalizePotentialDirectory(directory) {
+  const unresolved = [];
+  let current = path.resolve(directory);
+  while (true) {
+    try {
+      return path.join(fs.realpathSync(current), ...unresolved);
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw new CompanyConfigError("Unable to resolve the CCR bootstrap output directory safely.");
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        throw new CompanyConfigError("Unable to resolve the CCR bootstrap output directory safely.");
+      }
+      unresolved.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function pathIsWithin(root, target) {
+  const relative = path.relative(root, target);
+  return relative === "" || (
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
 }
 
 function printHelp() {
@@ -137,7 +177,8 @@ export function runSetup(argv = process.argv.slice(2), env = process.env) {
     return 0;
   }
   writeSetupConfig(options.output, config, options);
-  console.log(`PASS wrote a secret-free CCR bootstrap config to ${options.output}`);
+  console.log(`PASS wrote an API-key-free CCR bootstrap config to ${options.output}`);
+  console.log("It contains resolved endpoint/model identifiers; keep it outside repositories and private.");
   console.log("CCR will import it into SQLite on first start and archive the JSON file.");
   return 0;
 }

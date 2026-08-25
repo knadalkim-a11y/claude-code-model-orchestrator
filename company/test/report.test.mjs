@@ -76,15 +76,23 @@ const pricingDefinition = {
   }
 };
 
+const evalRunId = "11111111-1111-4111-8111-111111111111";
+const evalCaseOne = "22222222-2222-4222-8222-222222222222";
+const evalCaseTwo = "33333333-3333-4333-8333-333333333333";
+
 test("aggregates model, category, latency, error, override, baseline, and success KPIs", () => {
   const catalog = createModelCatalog(modelsDefinition, policyDefinition, {});
   const records = [
     event("usage:1", "internal_glm", "LOCAL_CODE", {
+      eval_case_id: evalCaseOne,
+      eval_run_id: evalRunId,
       input_tokens: 1_000_000,
       latency_ms: 100,
       estimated_api_cost: 0
     }),
     event("usage:2", "internal_gemma", "LOCAL_FAST", {
+      eval_case_id: evalCaseOne,
+      eval_run_id: evalRunId,
       output_tokens: 1_000_000,
       latency_ms: 300,
       status_code: 403,
@@ -92,6 +100,8 @@ test("aggregates model, category, latency, error, override, baseline, and succes
       estimated_api_cost: 0
     }),
     event("usage:3", "claude_sonnet", "PAID_BALANCED", {
+      eval_case_id: evalCaseOne,
+      eval_run_id: evalRunId,
       input_tokens: 1_000_000,
       output_tokens: 1_000_000,
       cache_read_tokens: 1_000_000,
@@ -103,13 +113,16 @@ test("aggregates model, category, latency, error, override, baseline, and succes
       estimated_api_cost: 10
     }),
     event("usage:4", "claude_opus", "PAID_STRONG", {
+      eval_case_id: evalCaseTwo,
+      eval_run_id: evalRunId,
       input_tokens: 1_000_000,
       output_tokens: 1_000_000,
       latency_ms: 400,
       status_code: 503,
       error_type: "HTTP_5XX",
       manual_override: true,
-      estimated_api_cost: 30
+      estimated_api_cost: 30,
+      timestamp: "2026-08-25T00:01:02.000Z"
     }),
     event("usage:1", "internal_glm", "LOCAL_CODE", {
       input_tokens: 999_000_000,
@@ -121,8 +134,24 @@ test("aggregates model, category, latency, error, override, baseline, and succes
     baselineName: "sonnet_only",
     catalog,
     evalResults: [
-      { duration_ms: 1000, profile: "v1", success: true },
-      { duration_ms: 3000, profile: "v1", success: false }
+      {
+        case_id: evalCaseOne,
+        completed_at: "2026-08-25T00:00:04.500Z",
+        duration_ms: 1000,
+        profile: "v1",
+        run_id: evalRunId,
+        started_at: "2026-08-25T00:00:00.000Z",
+        success: true
+      },
+      {
+        case_id: evalCaseTwo,
+        completed_at: "2026-08-25T00:01:03.000Z",
+        duration_ms: 3000,
+        profile: "v1",
+        run_id: evalRunId,
+        started_at: "2026-08-25T00:01:00.000Z",
+        success: false
+      }
     ],
     pricing: pricingDefinition
   });
@@ -151,8 +180,61 @@ test("aggregates model, category, latency, error, override, baseline, and succes
   assert.equal(report.successfulTasks, 1);
   assert.equal(report.taskSuccessRate, 50);
   assert.equal(report.averageTaskCompletionTimeMs, 2000);
+  assert.equal(report.evalAnthropicApiCost, 40);
   assert.equal(report.costPerSuccessfulTask, 40);
   assert.match(formatReport(report, catalog), /Actual Anthropic API Cost: \$40\.000000/u);
+});
+
+test("cost per successful task uses only correlated telemetry inside selected eval windows", () => {
+  const catalog = createModelCatalog(modelsDefinition, policyDefinition, {});
+  const records = [
+    event("usage:1", "claude_sonnet", "PAID_BALANCED", {
+      eval_case_id: evalCaseOne,
+      eval_run_id: evalRunId,
+      input_tokens: 1_000_000,
+      estimated_api_cost: 2,
+      timestamp: "2026-08-25T00:00:01.000Z"
+    }),
+    event("usage:2", "claude_opus", "PAID_STRONG", {
+      input_tokens: 1_000_000,
+      estimated_api_cost: 20,
+      timestamp: "2026-08-25T00:00:01.500Z"
+    })
+  ];
+  const report = aggregateReport(records, {
+    catalog,
+    evalResults: [{
+      case_id: evalCaseOne,
+      completed_at: "2026-08-25T00:00:02.000Z",
+      profile: "v1",
+      run_id: evalRunId,
+      started_at: "2026-08-25T00:00:00.000Z",
+      success: true
+    }],
+    pricing: pricingDefinition
+  });
+
+  assert.equal(report.actualAnthropicApiCost, 22);
+  assert.equal(report.evalAnthropicApiCost, 2);
+  assert.equal(report.costPerSuccessfulTask, 2);
+});
+
+test("cost per successful task stays UNKNOWN without attributable eval timestamps", () => {
+  const catalog = createModelCatalog(modelsDefinition, policyDefinition, {});
+  const report = aggregateReport([
+    event("usage:1", "claude_sonnet", "PAID_BALANCED", {
+      input_tokens: 1_000_000,
+      estimated_api_cost: 2
+    })
+  ], {
+    catalog,
+    evalResults: [{ profile: "v1", success: true }],
+    pricing: pricingDefinition
+  });
+
+  assert.equal(report.actualAnthropicApiCost, 2);
+  assert.equal(report.evalAnthropicApiCost, UNKNOWN);
+  assert.equal(report.costPerSuccessfulTask, UNKNOWN);
 });
 
 test("preserves UNKNOWN when any paid-token price is not configured", () => {
@@ -175,6 +257,73 @@ test("preserves UNKNOWN when any paid-token price is not configured", () => {
   assert.equal(report.estimatedSaving, UNKNOWN);
   assert.equal(report.savingPercent, UNKNOWN);
   assert.equal(report.costPerSuccessfulTask, UNKNOWN);
+});
+
+test("missing usage makes token ratios and a paid baseline UNKNOWN", () => {
+  const catalog = createModelCatalog(modelsDefinition, policyDefinition, {});
+  const report = aggregateReport([
+    event("usage:1", "internal_glm", "LOCAL_CODE", {
+      estimated_api_cost: 0,
+      token_usage_status: "MISSING"
+    }),
+    event("usage:2", "claude_sonnet", "PAID_BALANCED", {
+      estimated_api_cost: 2,
+      input_tokens: 1_000_000,
+      token_usage_status: "OBSERVED"
+    })
+  ], {
+    baselineName: "sonnet_only",
+    catalog,
+    pricing: pricingDefinition
+  });
+
+  assert.equal(report.actualAnthropicApiCost, 2);
+  assert.equal(report.missingTokenUsageCalls, 1);
+  assert.equal(report.localTokenRatio, UNKNOWN);
+  assert.equal(report.paidTokenRatio, UNKNOWN);
+  assert.equal(report.models.internal_glm.tokenRatio, UNKNOWN);
+  assert.equal(report.models.claude_sonnet.tokenRatio, UNKNOWN);
+  assert.equal(report.estimatedBaselineCost, UNKNOWN);
+});
+
+test("missing paid usage keeps actual cost UNKNOWN despite a legacy numeric estimate", () => {
+  const catalog = createModelCatalog(modelsDefinition, policyDefinition, {});
+  const report = aggregateReport([
+    event("usage:1", "claude_sonnet", "PAID_BALANCED", {
+      estimated_api_cost: 0,
+      token_usage_status: "MISSING"
+    })
+  ], {
+    baselineName: "sonnet_only",
+    catalog,
+    pricing: pricingDefinition
+  });
+
+  assert.equal(report.actualAnthropicApiCost, UNKNOWN);
+  assert.equal(report.estimatedBaselineCost, UNKNOWN);
+});
+
+test("total-only usage contributes token totals while component-based paid cost stays UNKNOWN", () => {
+  const catalog = createModelCatalog(modelsDefinition, policyDefinition, {});
+  const report = aggregateReport([
+    event("usage:1", "claude_sonnet", "PAID_BALANCED", {
+      estimated_api_cost: 0,
+      token_usage_status: "TOTAL_ONLY",
+      total_tokens: 321
+    })
+  ], {
+    baselineName: "sonnet_only",
+    catalog,
+    pricing: pricingDefinition
+  });
+
+  assert.equal(report.totalTokens, 321);
+  assert.equal(report.models.claude_sonnet.totalTokens, 321);
+  assert.equal(report.totalOnlyTokenUsageCalls, 1);
+  assert.equal(report.missingTokenUsageCalls, 0);
+  assert.equal(report.paidTokenRatio, 100);
+  assert.equal(report.actualAnthropicApiCost, UNKNOWN);
+  assert.equal(report.estimatedBaselineCost, UNKNOWN);
 });
 
 test("supports configured role_map baselines and Fusion logical aliases", () => {

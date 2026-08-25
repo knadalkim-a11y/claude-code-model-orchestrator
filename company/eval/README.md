@@ -36,6 +36,12 @@ process output. Temporary workspaces are removed after the run.
 - `paid`: whether executing the profile can use a paid API
 - `estimated_max_paid_cost_per_task`: explicit admission estimate for paid runs
 
+The committed `tasks.example.yaml` is the only free-execution exception. Its
+exact file digest, deterministic mock command, and complete fixture-tree digest
+are validated. Every copied, local, or modified dataset must set every profile to
+`paid: true`, even when an operator expects a local-only run. This conservative
+rule prevents a stale `paid: false` flag from bypassing the paid-eval guards.
+
 Supported exact placeholders are `{workspace}`, `{prompt}`, `{profile}`, and
 `{task_id}`. Replacement remains one argv element and is never shell-evaluated.
 
@@ -52,7 +58,8 @@ hostnames, model permission data, or credentials. Keep real datasets untracked.
 
 Copy the example dataset to an untracked local file. Replace the `baseline` and
 `v1` command argv with commands that launch the configured baseline and V1 CCR
-profiles. Select one or both profiles:
+profiles, remove `synthetic: true`, set `paid: true`, and add positive cost
+estimates. Select one or both profiles:
 
 ```bash
 node company/eval/runner/cli.mjs --dataset /path/to/tasks.local.yaml \
@@ -64,6 +71,18 @@ node company/eval/runner/cli.mjs --dataset /path/to/tasks.local.yaml \
 
 The command is intentionally configurable because Claude Code and CCR launch
 details vary by environment. The runner itself does not call either API.
+The agent command receives the inherited environment because it must launch CCR
+with user-owned credentials, so it is an explicit trust boundary: use only a
+trusted command and repository. Setup and verification commands receive a
+credential-stripped environment without API keys, tokens, private endpoint,
+proxy, or model-ID variables. Preinstall dependencies when those commands would
+otherwise require private registry credentials.
+
+The runner appends random run/case UUIDs to Claude Code's documented
+`ANTHROPIC_CUSTOM_HEADERS`. The Company extension reads them per request and
+removes both headers before the inner gateway or model provider. Existing
+unrelated custom headers are preserved. This remains correct when an already
+running CCR gateway is reused; no process-global correlation state is assumed.
 
 ## Paid execution guard
 
@@ -85,6 +104,11 @@ blocks paid execution. This is not a provider-side hard spending cap: the
 configured agent command should also enforce a provider-supported budget limit
 where one exists.
 
-Result JSONL contains task/profile identifiers, timing, exit status, and PASS /
-FAIL only. Use it with `company:report` and telemetry from the same scoped eval
-period to calculate success rate, completion time, and cost per successful task.
+Result JSONL contains task/profile identifiers, random run/case correlation IDs,
+timing, exit status, and PASS / FAIL only. Use it with `company:report` and
+telemetry from the same scoped eval period to calculate success rate, completion
+time, and cost per successful task. The report requires both correlation IDs and
+timestamps to match the selected result window. Run real evals with an isolated
+CCR telemetry and without concurrent non-eval traffic in the same case; missing correlation,
+timestamps, or matching telemetry keep the KPI `UNKNOWN` instead of assuming
+zero cost.

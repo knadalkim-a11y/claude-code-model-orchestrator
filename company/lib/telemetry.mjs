@@ -9,6 +9,8 @@ export const TELEMETRY_EVENT_FIELDS = Object.freeze([
   "timestamp",
   "request_id",
   "session_hash",
+  "eval_run_id",
+  "eval_case_id",
   "logical_role",
   "route_reason",
   "manual_override",
@@ -21,6 +23,8 @@ export const TELEMETRY_EVENT_FIELDS = Object.freeze([
   "output_tokens",
   "cache_read_tokens",
   "cache_write_tokens",
+  "total_tokens",
+  "token_usage_status",
   "latency_ms",
   "status",
   "status_code",
@@ -114,7 +118,7 @@ export function deriveRouteMetadata(input, pluginConfig, salt, options = {}) {
   const profileKind = configuredProfileKind(input?.headers, pluginConfig?.profiles);
   const directPhysicalSelection = Boolean(modelMatch && !roleMatch);
   const manualOverride = profileKind === "manual" || (
-    profileKind === "unknown" && directPhysicalSelection
+    profileKind !== "baseline" && directPhysicalSelection
   );
   const logicalRole = roleMatch ?? roleForModelKey(modelMatch?.key, roles) ?? UNKNOWN_VALUE;
   const routeReason = safeRouteReason({
@@ -127,6 +131,8 @@ export function deriveRouteMetadata(input, pluginConfig, salt, options = {}) {
   const now = typeof options.now === "function" ? options.now() : options.now ?? new Date().toISOString();
 
   return {
+    evalCaseId: safeCorrelationUuid(options.evalCaseId),
+    evalRunId: safeCorrelationUuid(options.evalRunId),
     localOrPaid: modelCategory(modelMatch),
     logicalRole,
     manualOverride,
@@ -161,6 +167,15 @@ export function buildTelemetryEvent(usageRow, routeMetadata, requestLogRow, plug
     : null;
   const category = modelCategory(actualModel, route.localOrPaid);
   const pricing = actualModel?.key ? pluginConfig?.models?.[actualModel.key]?.pricing : undefined;
+  const inputTokens = tokenCount(usageRow?.input_tokens);
+  const outputTokens = tokenCount(usageRow?.output_tokens);
+  const cacheReadTokens = tokenCount(usageRow?.cache_read_tokens);
+  const cacheWriteTokens = tokenCount(usageRow?.cache_write_tokens);
+  const reportedTotalTokens = tokenCount(usageRow?.total_tokens);
+  const componentTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+  const tokenUsageStatus = componentTokens > 0
+    ? "OBSERVED"
+    : reportedTotalTokens > 0 ? "TOTAL_ONLY" : "MISSING";
 
   const event = {
     schema_version: 1,
@@ -168,6 +183,8 @@ export function buildTelemetryEvent(usageRow, routeMetadata, requestLogRow, plug
     timestamp: safeTimestamp(usageRow?.created_at) ?? route.timestamp,
     request_id: safeRequestId(usageRow?.request_id ?? route.requestId, salt),
     session_hash: safeSessionHash(route.sessionHash),
+    eval_run_id: route.evalRunId,
+    eval_case_id: route.evalCaseId,
     logical_role: logicalRole,
     route_reason: allowedRouteReasons.has(route.routeReason) ? route.routeReason : "unclassified",
     manual_override: route.manualOverride,
@@ -176,17 +193,21 @@ export function buildTelemetryEvent(usageRow, routeMetadata, requestLogRow, plug
     model_key: actualModel?.key ?? route.modelKey ?? UNKNOWN_VALUE,
     provider: safeConfiguredValue(actualModel?.providerName ?? route.provider),
     local_or_paid: category,
-    input_tokens: tokenCount(usageRow?.input_tokens),
-    output_tokens: tokenCount(usageRow?.output_tokens),
-    cache_read_tokens: tokenCount(usageRow?.cache_read_tokens),
-    cache_write_tokens: tokenCount(usageRow?.cache_write_tokens),
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_write_tokens: cacheWriteTokens,
+    total_tokens: reportedTotalTokens || componentTokens,
+    token_usage_status: tokenUsageStatus,
     latency_ms: tokenCount(usageRow?.duration_ms),
     status: statusCode >= 200 && statusCode < 400 ? "success" : statusCode > 0 ? "error" : "unknown",
     status_code: statusCode,
     error_type: classifyHttpError(statusCode),
     fallback,
     fallback_reason: fallback === true ? "retry_or_model_chain" : null,
-    estimated_api_cost: calculateExplicitApiCost(usageRow, pricing, category)
+    estimated_api_cost: category === "paid" && tokenUsageStatus !== "OBSERVED"
+      ? UNKNOWN_COST
+      : calculateExplicitApiCost(usageRow, pricing, category)
   };
   return pickTelemetryFields(event);
 }
@@ -292,6 +313,8 @@ function roleForModelKey(modelKey, roles) {
 
 function normalizeRouteMetadata(value) {
   return {
+    evalCaseId: safeCorrelationUuid(value?.evalCaseId ?? value?.eval_case_id),
+    evalRunId: safeCorrelationUuid(value?.evalRunId ?? value?.eval_run_id),
     localOrPaid: value?.localOrPaid ?? value?.local_or_paid ?? "unknown",
     logicalRole: value?.logicalRole ?? value?.logical_role ?? UNKNOWN_VALUE,
     manualOverride: Boolean(value?.manualOverride ?? value?.manual_override),
@@ -336,6 +359,13 @@ function safeConfiguredValue(value) {
 function safeSessionHash(value) {
   const normalized = nonEmptyString(value);
   return normalized && /^sha256:[a-f0-9]{64}$/.test(normalized) ? normalized : null;
+}
+
+function safeCorrelationUuid(value) {
+  const normalized = nonEmptyString(value)?.toLowerCase();
+  return normalized && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(normalized)
+    ? normalized
+    : null;
 }
 
 function safeTimestamp(value) {

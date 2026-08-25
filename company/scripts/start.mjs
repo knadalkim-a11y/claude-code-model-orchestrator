@@ -11,16 +11,19 @@ const projectRoot = path.resolve(companyDir, "..");
 
 export function resolveStartRequest(argv, env = process.env) {
   const definition = loadCompanyDefinition({
-    models: path.join(companyDir, "config", "models.example.yaml"),
-    policy: path.join(companyDir, "config", "policy.v1.example.yaml"),
-    pricing: path.join(companyDir, "config", "pricing.example.yaml")
+    models: resolveConfigPath(env.COMPANY_MODELS_CONFIG, "models.local.yaml", "models.example.yaml"),
+    policy: resolveConfigPath(env.COMPANY_POLICY_CONFIG, "policy.v1.local.yaml", "policy.v1.example.yaml"),
+    pricing: resolveConfigPath(env.COMPANY_PRICING_CONFIG, "pricing.local.yaml", "pricing.example.yaml")
   });
+  const manualProfileByModel = new Map(
+    definition.policy.manual_profiles.map((profile) => [profile.model, profile.id])
+  );
   const aliases = {
     baseline: definition.policy.eval_profiles.baseline.id,
-    "local-gemma": "company-force-local-gemma",
-    "local-glm": "company-force-local-glm",
-    opus: "company-force-paid-opus",
-    sonnet: "company-force-paid-sonnet",
+    "local-gemma": manualProfileByModel.get("internal_gemma"),
+    "local-glm": manualProfileByModel.get("internal_glm"),
+    opus: manualProfileByModel.get("claude_opus"),
+    sonnet: manualProfileByModel.get("claude_sonnet"),
     v1: definition.policy.static_profile.id
   };
   const knownIds = new Set([
@@ -46,7 +49,10 @@ export function resolveStartRequest(argv, env = process.env) {
     if (argument === "--help" || argument === "-h") return { help: true };
     throw new CompanyConfigError(`Unknown option: ${argument}`);
   }
-  const profileId = aliases[profileRef] ?? profileRef;
+  const profileId = Object.hasOwn(aliases, profileRef) ? aliases[profileRef] : profileRef;
+  if (!profileId) {
+    throw new CompanyConfigError(`Company policy does not configure profile alias: ${profileRef}`);
+  }
   if (!knownIds.has(profileId)) {
     throw new CompanyConfigError(`Unknown company profile: ${profileRef}`);
   }
@@ -54,6 +60,14 @@ export function resolveStartRequest(argv, env = process.env) {
     agentArgs = ["--model", definition.policy.static_profile.start_model];
   }
   return { agentArgs, profileId };
+}
+
+function resolveConfigPath(environmentValue, localName, exampleName) {
+  if (typeof environmentValue === "string" && environmentValue.trim()) {
+    return path.resolve(environmentValue.trim());
+  }
+  const localPath = path.join(companyDir, "config", localName);
+  return fs.existsSync(localPath) ? localPath : path.join(companyDir, "config", exampleName);
 }
 
 function printHelp() {
@@ -71,12 +85,19 @@ export function runStart(argv = process.argv.slice(2), env = process.env) {
     throw new CompanyConfigError("CCR CLI build is missing. Run npm run build:assets first.");
   }
   const result = spawnSync(process.execPath, [cli, request.profileId, "--", ...request.agentArgs], {
-    env,
+    env: companyRuntimeEnvironment(env),
     stdio: "inherit"
   });
   if (result.error) throw new CompanyConfigError("Unable to start the CCR profile.");
   if (result.signal) throw new CompanyConfigError(`CCR profile stopped by signal ${result.signal}.`);
   return result.status ?? 1;
+}
+
+export function companyRuntimeEnvironment(env = process.env) {
+  const runtimeEnv = { ...env };
+  runtimeEnv.GATEWAY_LOG_ENABLED = "false";
+  runtimeEnv.GATEWAY_LOG_LEVEL = "silent";
+  return runtimeEnv;
 }
 
 if (path.resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {

@@ -35,6 +35,7 @@ cd claude-code-model-orchestrator
 git remote -v
 npm ci
 cp .env.example .env
+chmod 600 .env
 ```
 
 `.env`에 개인 환경의 값을 입력한다.
@@ -53,6 +54,7 @@ ANTHROPIC_OPUS_MODEL_ID=
 - 실제 key, endpoint, model ID를 `*.example.yaml`이나 tracked file에 넣지 않는다.
 - Root npm의 `company:*` 명령은 repository root의 `.env`를 있으면 자동으로 읽는다.
 - `.env`, `*.local.yaml`, telemetry와 eval result는 `.gitignore` 대상이다.
+- Setup bootstrap에는 resolved endpoint/model ID가 포함되므로 repository checkout 내부 `--output`은 거부된다.
 
 가격을 설정하려면 example을 untracked local file로 복사한다. 빈 paid 가격은 임의 값 대신 `UNKNOWN`으로 유지된다.
 
@@ -89,7 +91,7 @@ CCR_INTERNAL_APP_DATA_DIR=C:\absolute\user-owned\company-ccr-app-data
 CCR_INTERNAL_USER_DATA_DIR=C:\absolute\user-owned\company-ccr-user-data
 ```
 
-동일 환경변수가 `company:start`, extension과 report에도 전달되므로 config/usage/telemetry 위치가 일치한다. 기존 SQLite에 수동 merge할 때 provider key를 UI나 SQLite에 저장하지 말고, generated provider/profile/extension 설정만 옮긴다.
+동일 환경변수가 `company:start`, extension과 report에도 전달되므로 config/usage/telemetry 위치가 일치한다. 기존 SQLite에 수동 merge할 때 provider key를 UI나 SQLite에 저장하지 말고 generated provider/profile/extension 설정과 `observability.requestLogBodyCapture: none`을 함께 옮긴다. Extension도 시작할 때 이 값을 process memory에서 `none`으로 강제하지만 persistent 설정 역시 반드시 수정한다.
 
 ## Start Claude Code
 
@@ -193,7 +195,7 @@ npm run company:report -- \
 npm run company:report -- --baseline existing_policy
 ```
 
-Eval result와 같은 기간의 telemetry를 결합하면 task success와 cost-per-success KPI를 출력한다.
+Eval result와 telemetry를 결합하면 task success와 cost-per-success KPI를 출력한다. Runner가 생성한 random `run_id`/`case_id`가 일치하고 선택된 result의 `started_at`부터 `completed_at` 사이에 기록된 call만 비용 분자에 포함한다.
 
 ```bash
 npm run company:report -- \
@@ -201,7 +203,7 @@ npm run company:report -- \
   --eval-profile v1
 ```
 
-출력에는 model별 call/token, Local/Paid call·token ratio, actual/baseline cost, saving, 평균/median latency, 403/429/5xx, Sonnet/Opus manual override, task success rate, completion time와 cost per successful task가 포함된다.
+출력에는 model별 call/token, Local/Paid call·token ratio, actual/baseline cost, saving, 평균/median latency, 403/429/5xx, Sonnet/Opus manual override, task success rate, completion time와 cost per successful task가 포함된다. Eval 비용 귀속이 섞이지 않도록 eval 동안에는 격리된 CCR state/telemetry를 사용하고 같은 eval process에서 일반 작업을 동시에 실행하지 않는다. Correlation ID, timestamp, 또는 대응 telemetry가 없으면 KPI는 `UNKNOWN`이다.
 
 ### Eval
 
@@ -218,7 +220,7 @@ npm run company:eval -- --execute \
   --output company/eval/results/eval-results.jsonl
 ```
 
-실제 Baseline/V1 비교는 example dataset을 untracked `tasks.local.yaml`로 복사하고 structured `command.argv`, repository/fixture와 verification을 설정한다. Dataset에 internal source/prompt를 commit하지 않는다.
+실제 Baseline/V1 비교는 example dataset을 untracked `tasks.local.yaml`로 복사하고 `synthetic` 표시를 제거한 뒤 모든 profile의 `paid: true`, positive cost estimate, structured `command.argv`, repository/fixture와 verification을 설정한다. Bundled synthetic dataset만 무료 실행 예외이며, 복사·수정한 dataset은 예상상 local-only여도 유료 guard를 요구한다. Dataset에 internal source/prompt를 commit하지 않는다.
 
 유료 가능 profile을 실행하려면 네 가지 guard가 모두 필요하다.
 
@@ -232,7 +234,7 @@ npm run company:eval -- \
   --output company/eval/results/eval-results.jsonl
 ```
 
-각 paid run에는 dataset의 positive maximum cost estimate도 필요하다. `MAX_PAID_COST`는 admission guard이지 provider-side hard cap은 아니다. 세부 schema는 [eval/README.md](eval/README.md)에 있다.
+각 paid run에는 dataset의 positive maximum cost estimate도 필요하다. `MAX_PAID_COST`는 admission guard이지 provider-side hard cap은 아니다. Agent command는 Gateway 구동을 위해 credential 환경을 받는 trust boundary다. 신뢰하는 command/repository만 사용한다. Setup과 verification command에는 key, token, private endpoint/model environment를 전달하지 않는다. 세부 schema는 [eval/README.md](eval/README.md)에 있다.
 
 ## Tests
 
@@ -257,6 +259,7 @@ Company tests는 mock `fetch`, loopback-compatible response와 synthetic fixture
 - Report file 없음: telemetry가 enabled인지, CCR를 최소 한 번 실행했는지, custom path가 absolute인지 확인한다.
 - Paid cost `UNKNOWN`: `pricing.local.yaml`에 네 token category를 모두 입력한다. 계약 단가는 commit하지 않는다.
 - Native dependency install 실패: 지원 OS의 C/C++ build prerequisite와 Node ABI를 확인한다.
+- `GATEWAY_LOG_ENABLED`/`GATEWAY_LOG_LEVEL`: upstream payload/endpoint logging을 막기 위해 `company:start`와 extension이 각각 `false`/`silent`로 강제한다. Company V1 운영 환경에서 override하지 않는다.
 
 ## Documentation
 

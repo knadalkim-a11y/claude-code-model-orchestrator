@@ -103,15 +103,19 @@ export function aggregateReport(records, options) {
   let totalTokens = 0;
   let manualSonnetOverrides = 0;
   let manualOpusOverrides = 0;
+  let missingTokenUsageCalls = 0;
+  let totalOnlyTokenUsageCalls = 0;
 
   for (const event of events) {
     const modelKey = identifyModel(event.raw, catalog);
     const model = modelKey ? catalog.models[modelKey] : null;
     const stats = modelKey ? modelStats[modelKey] : unknownModelStats;
     stats.calls += 1;
-    addTokenUsage(stats, event.tokens);
-    const eventTokens = totalTokenUsage(event.tokens);
+    addTokenUsage(stats, event.tokens, event.totalTokens);
+    const eventTokens = event.totalTokens;
     totalTokens += eventTokens;
+    if (event.tokenUsageStatus === "MISSING") missingTokenUsageCalls += 1;
+    if (event.tokenUsageStatus === "TOTAL_ONLY") totalOnlyTokenUsageCalls += 1;
 
     const category = model?.category === "local" || model?.category === "paid"
       ? model.category
@@ -143,13 +147,19 @@ export function aggregateReport(records, options) {
     : UNKNOWN;
   const taskKpis = summarizeTaskKpis(options.evalResults, events);
   const successfulTasks = taskKpis.successful;
-  const costPerSuccessfulTask = knownNumber(actualCost) && successfulTasks > 0
-    ? actualCost / successfulTasks
+  const evalEvents = taskKpis.attributionCases
+    ? eventsForEvalCases(events, taskKpis.attributionCases)
+    : null;
+  const evalActualCost = evalEvents && evalEvents.length > 0
+    ? sumActualCost(evalEvents, catalog, pricing)
+    : UNKNOWN;
+  const costPerSuccessfulTask = knownNumber(evalActualCost) && successfulTasks > 0
+    ? evalActualCost / successfulTasks
     : UNKNOWN;
 
   for (const stats of [...Object.values(modelStats), unknownModelStats]) {
     stats.callRatio = ratio(stats.calls, events.length);
-    stats.tokenRatio = ratio(stats.totalTokens, totalTokens);
+    stats.tokenRatio = missingTokenUsageCalls === 0 ? ratio(stats.totalTokens, totalTokens) : UNKNOWN;
   }
 
   return {
@@ -164,11 +174,13 @@ export function aggregateReport(records, options) {
     models: modelStats,
     unknownModel: unknownModelStats,
     localCallRatio: ratio(categoryStats.local.calls, events.length),
-    localTokenRatio: ratio(categoryStats.local.tokens, totalTokens),
+    localTokenRatio: missingTokenUsageCalls === 0 ? ratio(categoryStats.local.tokens, totalTokens) : UNKNOWN,
     paidCallRatio: ratio(categoryStats.paid.calls, events.length),
-    paidTokenRatio: ratio(categoryStats.paid.tokens, totalTokens),
+    paidTokenRatio: missingTokenUsageCalls === 0 ? ratio(categoryStats.paid.tokens, totalTokens) : UNKNOWN,
     unknownCallRatio: ratio(categoryStats.unknown.calls, events.length),
-    unknownTokenRatio: ratio(categoryStats.unknown.tokens, totalTokens),
+    unknownTokenRatio: missingTokenUsageCalls === 0 ? ratio(categoryStats.unknown.tokens, totalTokens) : UNKNOWN,
+    missingTokenUsageCalls,
+    totalOnlyTokenUsageCalls,
     actualAnthropicApiCost: actualCost,
     baseline: options.baselineName || "sonnet_only",
     estimatedBaselineCost: baselineCost,
@@ -183,6 +195,7 @@ export function aggregateReport(records, options) {
     successfulTasks,
     taskSuccessRate: taskKpis.total > 0 ? ratio(successfulTasks, taskKpis.total) : UNKNOWN,
     averageTaskCompletionTimeMs: average(taskKpis.durations),
+    evalAnthropicApiCost: evalActualCost,
     costPerSuccessfulTask
   };
 }
@@ -210,6 +223,8 @@ export function formatReport(report, catalog) {
     `Local Token Ratio: ${formatPercent(report.localTokenRatio)}`,
     `Paid Call Ratio: ${formatPercent(report.paidCallRatio)}`,
     `Paid Token Ratio: ${formatPercent(report.paidTokenRatio)}`,
+    `Missing token usage calls: ${report.missingTokenUsageCalls}`,
+    `Total-only token usage calls: ${report.totalOnlyTokenUsageCalls}`,
     "",
     `Actual Anthropic API Cost: ${formatCost(report.actualAnthropicApiCost)}`,
     `Estimated Baseline Cost (${report.baseline}): ${formatCost(report.estimatedBaselineCost)}`,
@@ -217,6 +232,7 @@ export function formatReport(report, catalog) {
     `Saving %: ${formatPercent(report.savingPercent)}`,
     `Task Success Rate: ${report.successfulTasks}/${report.evaluatedTasks} (${formatPercent(report.taskSuccessRate)})`,
     `Average task completion time: ${formatMilliseconds(report.averageTaskCompletionTimeMs)}`,
+    `Eval Anthropic API Cost: ${formatCost(report.evalAnthropicApiCost)}`,
     `Cost per Successful Task: ${formatCost(report.costPerSuccessfulTask)}`,
     "",
     `Average latency: ${formatMilliseconds(report.averageLatencyMs)}`,
@@ -262,11 +278,32 @@ function normalizeEvents(records, options) {
       name,
       nonNegativeNumber(raw[snake] ?? raw[camel], `Telemetry record ${index + 1} ${snake}`, 0)
     ]));
+    const componentTokenTotal = totalTokenUsage(tokens);
+    const rawTotalTokens = raw.total_tokens ?? raw.totalTokens;
+    const reportedTotalTokens = rawTotalTokens === null || rawTotalTokens === undefined || rawTotalTokens === UNKNOWN
+      ? 0
+      : nonNegativeNumber(rawTotalTokens, `Telemetry record ${index + 1} total_tokens`);
+    const explicitTokenUsageStatus = nonEmpty(raw.token_usage_status ?? raw.tokenUsageStatus)?.toUpperCase();
+    if (
+      explicitTokenUsageStatus &&
+      explicitTokenUsageStatus !== "OBSERVED" &&
+      explicitTokenUsageStatus !== "TOTAL_ONLY" &&
+      explicitTokenUsageStatus !== "MISSING"
+    ) {
+      throw new ReportInputError(`Telemetry record ${index + 1} token_usage_status is invalid.`);
+    }
+    const inferredTokenUsageStatus = componentTokenTotal > 0
+      ? "OBSERVED"
+      : reportedTotalTokens > 0 ? "TOTAL_ONLY" : "MISSING";
+    let tokenUsageStatus = explicitTokenUsageStatus ?? inferredTokenUsageStatus;
+    if (tokenUsageStatus === "OBSERVED" && componentTokenTotal === 0) tokenUsageStatus = inferredTokenUsageStatus;
+    if (tokenUsageStatus === "TOTAL_ONLY" && reportedTotalTokens === 0) tokenUsageStatus = "MISSING";
+    const totalTokens = tokenUsageStatus === "TOTAL_ONLY" ? reportedTotalTokens : componentTokenTotal;
     const latencyValue = raw.latency_ms ?? raw.latencyMs;
     const latency = latencyValue === null || latencyValue === undefined
       ? null
       : nonNegativeNumber(latencyValue, `Telemetry record ${index + 1} latency_ms`);
-    events.push({ latency, raw, timestamp, tokens });
+    events.push({ latency, raw, timestamp, tokenUsageStatus, tokens, totalTokens });
   }
   return { duplicatesSkipped, events };
 }
@@ -313,6 +350,7 @@ function sumActualCost(events, catalog, pricing) {
       : normalizeCategory(event.raw.local_or_paid ?? event.raw.localOrPaid);
     if (category === "local") continue;
     if (category !== "paid") return UNKNOWN;
+    if (event.tokenUsageStatus !== "OBSERVED") return UNKNOWN;
 
     const snakePresent = Object.hasOwn(event.raw, "estimated_api_cost");
     const camelPresent = Object.hasOwn(event.raw, "estimatedApiCost");
@@ -339,10 +377,10 @@ function sumCost(events, catalog, pricing, selectModel, actualOnly) {
     if (!model) {
       const category = normalizeCategory(event.raw.local_or_paid ?? event.raw.localOrPaid);
       if (actualOnly && category === "local") continue;
-      if (totalTokenUsage(event.tokens) === 0) continue;
       return UNKNOWN;
     }
     if (model.category === "local") continue;
+    if (event.tokenUsageStatus !== "OBSERVED") return UNKNOWN;
     const modelPricing = pricing[modelKey];
     if (!modelPricing || TOKEN_FIELDS.some(([, , , , priceName]) => !Number.isFinite(modelPricing[priceName]))) {
       return UNKNOWN;
@@ -383,7 +421,9 @@ function classifyHttpStatus(raw, counts) {
 
 function summarizeTaskKpis(evalResults, events) {
   if (Array.isArray(evalResults) && evalResults.length > 0) {
+    const attributionCases = evalResults.map(evalResultAttribution);
     return {
+      attributionCases: attributionCases.every(Boolean) ? attributionCases : null,
       durations: evalResults
         .map((result) => result?.duration_ms ?? result?.durationMs)
         .filter((value) => Number.isFinite(value) && value >= 0)
@@ -400,10 +440,42 @@ function summarizeTaskKpis(evalResults, events) {
     }
   }
   return {
+    attributionCases: null,
     durations: [],
     successful: [...tasks.values()].filter(Boolean).length,
     total: tasks.size
   };
+}
+
+function evalResultAttribution(result) {
+  const startedAt = Date.parse(result?.started_at ?? result?.startedAt);
+  const completedAt = Date.parse(result?.completed_at ?? result?.completedAt);
+  const runId = correlationUuid(result?.run_id ?? result?.runId);
+  const caseId = correlationUuid(result?.case_id ?? result?.caseId);
+  if (
+    !Number.isFinite(startedAt) ||
+    !Number.isFinite(completedAt) ||
+    startedAt > completedAt ||
+    !runId ||
+    !caseId
+  ) return null;
+  return { caseId, completedAt, runId, startedAt };
+}
+
+function eventsForEvalCases(events, attributionCases) {
+  const matched = [];
+  for (const attribution of attributionCases) {
+    const caseEvents = events.filter((event) =>
+      event.timestamp !== null &&
+      event.timestamp >= attribution.startedAt &&
+      event.timestamp <= attribution.completedAt &&
+      correlationUuid(event.raw.eval_run_id ?? event.raw.evalRunId) === attribution.runId &&
+      correlationUuid(event.raw.eval_case_id ?? event.raw.evalCaseId) === attribution.caseId
+    );
+    if (caseEvents.length === 0) return null;
+    matched.push(...caseEvents);
+  }
+  return matched;
 }
 
 function emptyModelStats() {
@@ -419,12 +491,12 @@ function emptyModelStats() {
   };
 }
 
-function addTokenUsage(stats, tokens) {
+function addTokenUsage(stats, tokens, totalTokens) {
   stats.inputTokens += tokens.input;
   stats.outputTokens += tokens.output;
   stats.cacheReadTokens += tokens.cacheRead;
   stats.cacheWriteTokens += tokens.cacheWrite;
-  stats.totalTokens += totalTokenUsage(tokens);
+  stats.totalTokens += totalTokens;
 }
 
 function totalTokenUsage(tokens) {
@@ -469,6 +541,13 @@ function addAlias(aliases, alias, modelKey) {
 
 function normalizeAlias(value) {
   return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
+}
+
+function correlationUuid(value) {
+  const normalized = normalizeAlias(value);
+  return normalized && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(normalized)
+    ? normalized
+    : null;
 }
 
 function nonEmpty(value) {

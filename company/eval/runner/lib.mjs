@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 
 const TASK_TYPES = new Set([
@@ -14,6 +16,13 @@ const TASK_TYPES = new Set([
 ]);
 const VERIFICATION_KINDS = ["build", "test", "lint", "predefined"];
 const EXECUTION_GRANT = Symbol("company eval execution grant");
+const runnerDirectory = path.dirname(fileURLToPath(import.meta.url));
+const bundledSyntheticDataset = path.resolve(runnerDirectory, "..", "datasets", "tasks.example.yaml");
+const bundledSyntheticFixtureDirectory = path.resolve(runnerDirectory, "..", "fixtures");
+const bundledSyntheticDatasetDigest = "de3b733f3c7b97dc38bd8ec31629dbfb020f453f9512e9cef49f444a9dcc1d2a";
+const bundledSyntheticFixtureDigest = "db75a34b3212df9db67b69d919919d573ed4895dc26015146dddd31914e362d4";
+const evalRunHeader = "X-Company-Eval-Run-Id";
+const evalCaseHeader = "X-Company-Eval-Case-Id";
 
 export class EvalConfigError extends Error {
   constructor(message) {
@@ -24,18 +33,23 @@ export class EvalConfigError extends Error {
 
 export function loadEvalDataset(filePath) {
   const absolutePath = path.resolve(filePath);
+  let source;
   let raw;
   try {
-    raw = yaml.load(fs.readFileSync(absolutePath, "utf8"));
+    source = fs.readFileSync(absolutePath, "utf8");
+    raw = yaml.load(source);
   } catch {
     throw new EvalConfigError("Unable to read a valid eval dataset YAML.");
   }
-  return validateEvalDataset(raw, absolutePath);
+  return validateEvalDataset(raw, absolutePath, { sourceDigest: sha256(source) });
 }
 
-export function validateEvalDataset(raw, sourcePath = path.resolve("eval-dataset.yaml")) {
+export function validateEvalDataset(raw, sourcePath = path.resolve("eval-dataset.yaml"), options = {}) {
   const root = record(raw, "eval dataset");
   if (root.version !== 1) throw new EvalConfigError("Eval dataset version must be 1.");
+  if (root.synthetic !== undefined && typeof root.synthetic !== "boolean") {
+    throw new EvalConfigError("synthetic must be boolean when configured.");
+  }
   const rawProfiles = record(root.profiles, "profiles");
   for (const required of ["baseline", "v1"]) {
     if (!rawProfiles[required]) throw new EvalConfigError(`profiles.${required} is required.`);
@@ -119,13 +133,75 @@ export function validateEvalDataset(raw, sourcePath = path.resolve("eval-dataset
     };
   });
 
+  const synthetic = isBundledSyntheticDataset(root, sourcePath, profiles, tasks, options.sourceDigest);
+  if (!synthetic) {
+    const unsafeProfile = Object.values(profiles).find((profile) => profile.paid !== true);
+    if (unsafeProfile) {
+      throw new EvalConfigError(
+        `Non-bundled eval profile ${unsafeProfile.name} must set paid: true so paid execution guards cannot be bypassed.`
+      );
+    }
+  }
+
   return {
     datasetDirectory,
     profiles,
     sourcePath: path.resolve(sourcePath),
+    synthetic,
     tasks,
     version: 1
   };
+}
+
+function isBundledSyntheticDataset(root, sourcePath, profiles, tasks, sourceDigest) {
+  if (
+    root.synthetic !== true ||
+    path.resolve(sourcePath) !== bundledSyntheticDataset ||
+    sourceDigest !== bundledSyntheticDatasetDigest
+  ) return false;
+  const expectedAgentArgv = ["node", "mock-agent.mjs", "{workspace}", "{prompt}"];
+  const profilesAreSafe = Object.values(profiles).every((profile) =>
+    profile.paid === false &&
+    profile.command.argv.length === expectedAgentArgv.length &&
+    profile.command.argv.every((argument, index) => argument === expectedAgentArgv[index])
+  );
+  const fixturesAreBundled = tasks.every((task) =>
+    task.sourceKind === "fixture" &&
+    (task.source === bundledSyntheticFixtureDirectory || task.source.startsWith(`${bundledSyntheticFixtureDirectory}${path.sep}`))
+  );
+  return profilesAreSafe && fixturesAreBundled && tasks.length === 1 &&
+    digestFixtureTree(tasks[0].source) === bundledSyntheticFixtureDigest;
+}
+
+function digestFixtureTree(root) {
+  const hash = createHash("sha256");
+  try {
+    const visit = (directory) => {
+      const entries = fs.readdirSync(directory, { withFileTypes: true })
+        .sort((left, right) => left.name.localeCompare(right.name, "en"));
+      for (const entry of entries) {
+        const absolute = path.join(directory, entry.name);
+        const relative = path.relative(root, absolute).split(path.sep).join("/");
+        if (entry.isDirectory()) {
+          visit(absolute);
+        } else if (entry.isFile()) {
+          hash.update(`file:${relative}\0`);
+          hash.update(fs.readFileSync(absolute));
+          hash.update("\0");
+        } else {
+          throw new Error("Synthetic fixtures cannot contain links or special files.");
+        }
+      }
+    };
+    visit(root);
+    return hash.digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+function sha256(value) {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 export function createEvalPlan(dataset, options = {}) {
@@ -201,7 +277,7 @@ export async function executeEvalPlan(plan, grant, options = {}) {
         filter: (source) => path.basename(source) !== ".git",
         recursive: true
       });
-      results.push(await executeCase(item, workspace, runId, options.env ?? process.env));
+      results.push(await executeCase(item, workspace, runId, randomUUID(), options.env ?? process.env));
     }
   } finally {
     if (path.basename(tempRoot).startsWith("company-ccr-eval-")) {
@@ -265,45 +341,65 @@ export function formatEvalSummary(summary) {
   return `${lines.join("\n")}\n`;
 }
 
-async function executeCase(item, workspace, runId, inheritedEnv) {
+async function executeCase(item, workspace, runId, caseId, inheritedEnv) {
   const startedAt = new Date();
-  const deadline = Date.now() + item.task.timeoutMs;
+  const startedMonotonic = performance.now();
+  const deadline = startedMonotonic + item.task.timeoutMs;
   const context = {
     profile: item.profile.name,
     prompt: item.task.prompt,
     task_id: item.task.taskId,
     workspace
   };
-  const commandEnv = {
+  const agentEnvironment = {
     ...inheritedEnv,
+    ANTHROPIC_CUSTOM_HEADERS: withEvalCorrelationHeaders(
+      inheritedEnv.ANTHROPIC_CUSTOM_HEADERS,
+      runId,
+      caseId
+    ),
+    COMPANY_EVAL_CASE_ID: caseId,
     COMPANY_EVAL_PROFILE: item.profile.name,
+    COMPANY_EVAL_RUN_ID: runId,
     COMPANY_EVAL_TASK_ID: item.task.taskId
   };
+  const verificationEnvironment = sanitizeEvalVerificationEnvironment(agentEnvironment);
   let setup = null;
   let agent = skippedCommand("blocked_by_setup");
   const verification = Object.fromEntries(item.task.verifications.map(({ kind }) => [kind, skippedCommand("blocked_by_agent")]));
 
   if (item.task.setup) {
-    setup = await runWithDeadline(expandCommand(item.task.setup, context), workspace, deadline, commandEnv);
+    setup = await runWithDeadline(
+      expandCommand(item.task.setup, context),
+      workspace,
+      deadline,
+      verificationEnvironment
+    );
   }
   const setupPassed = setup === null || commandPassed(setup, item.task.setup.expectedExitCode);
   if (setupPassed) {
-    agent = await runWithDeadline(expandCommand(item.profile.command, context), workspace, deadline, commandEnv);
+    agent = await runWithDeadline(expandCommand(item.profile.command, context), workspace, deadline, agentEnvironment);
   }
   const agentPassed = setupPassed && commandPassed(agent, item.task.expectedExitCode);
   if (agentPassed) {
     for (const check of item.task.verifications) {
-      verification[check.kind] = await runWithDeadline(expandCommand(check, context), workspace, deadline, commandEnv);
+      verification[check.kind] = await runWithDeadline(
+        expandCommand(check, context),
+        workspace,
+        deadline,
+        verificationEnvironment
+      );
     }
   }
   const verificationPassed = item.task.verifications.every((check) =>
     commandPassed(verification[check.kind], check.expectedExitCode)
   );
   const success = agentPassed && verificationPassed;
-  const completedAt = new Date();
+  const completedAt = new Date(Math.max(Date.now(), startedAt.getTime()));
   return {
     schema_version: 1,
     run_id: runId,
+    case_id: caseId,
     task_id: item.task.taskId,
     task_type: item.task.type,
     profile: item.profile.name,
@@ -311,7 +407,7 @@ async function executeCase(item, workspace, runId, inheritedEnv) {
     estimated_max_paid_cost: item.estimatedMaxPaidCost,
     started_at: startedAt.toISOString(),
     completed_at: completedAt.toISOString(),
-    duration_ms: completedAt.getTime() - startedAt.getTime(),
+    duration_ms: Math.max(0, Math.round(performance.now() - startedMonotonic)),
     success,
     status: success ? "PASS" : commandTimedOut(setup, agent, verification) ? "TIMEOUT" : "FAIL",
     setup: sanitizeCommandResult(setup),
@@ -322,15 +418,40 @@ async function executeCase(item, workspace, runId, inheritedEnv) {
   };
 }
 
+export function sanitizeEvalVerificationEnvironment(environment = process.env) {
+  return Object.fromEntries(Object.entries(environment).filter(([name]) => !sensitiveEvalEnvironmentName(name)));
+}
+
+export function withEvalCorrelationHeaders(existing, runId, caseId) {
+  const reservedNames = new Set([evalRunHeader.toLowerCase(), evalCaseHeader.toLowerCase()]);
+  const retained = String(existing ?? "").split(/\r?\n/u).filter((line) => {
+    const separator = line.indexOf(":");
+    if (separator < 0) return line.trim().length > 0;
+    return !reservedNames.has(line.slice(0, separator).trim().toLowerCase());
+  });
+  retained.push(`${evalRunHeader}: ${runId}`, `${evalCaseHeader}: ${caseId}`);
+  return retained.join("\n");
+}
+
+function sensitiveEvalEnvironmentName(name) {
+  const normalized = String(name).toUpperCase();
+  return normalized.startsWith("INTERNAL_") ||
+    normalized.startsWith("ANTHROPIC_") ||
+    normalized.startsWith("COMPANY_CCR_BEARER_") ||
+    normalized.startsWith("COMPANY_CCR_X_API_KEY_") ||
+    /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?|AUTHORIZATION|SALT)(?:$|_)/u.test(normalized) ||
+    /(?:^|_)(?:BASE_URL|ENDPOINT|MODEL_ID|PROXY|URL|URI)$/u.test(normalized);
+}
+
 async function runWithDeadline(commandConfig, cwd, deadline, env) {
-  const remaining = deadline - Date.now();
+  const remaining = deadline - performance.now();
   if (remaining <= 0) return { durationMs: 0, exitCode: null, skipped: false, spawnError: false, timedOut: true };
   return runCommand(commandConfig.argv, { cwd, env, timeoutMs: remaining });
 }
 
 function runCommand(argv, options) {
   return new Promise((resolve) => {
-    const started = Date.now();
+    const started = performance.now();
     let child;
     let forceKillTimer;
     let settled = false;
@@ -346,7 +467,7 @@ function runCommand(argv, options) {
         windowsHide: true
       });
     } catch {
-      resolve({ durationMs: Date.now() - started, exitCode: null, skipped: false, spawnError: true, timedOut: false });
+      resolve({ durationMs: performance.now() - started, exitCode: null, skipped: false, spawnError: true, timedOut: false });
       return;
     }
     const timer = setTimeout(() => {
@@ -361,7 +482,7 @@ function runCommand(argv, options) {
       settled = true;
       clearTimeout(timer);
       clearTimeout(forceKillTimer);
-      resolve({ durationMs: Date.now() - started, exitCode, skipped: false, spawnError, timedOut });
+      resolve({ durationMs: performance.now() - started, exitCode, skipped: false, spawnError, timedOut });
     };
     child.once("error", () => finish(null, true));
     child.once("exit", (code) => finish(code, false));

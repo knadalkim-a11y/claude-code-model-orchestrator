@@ -1,4 +1,5 @@
 version: 1
+synthetic: true
 
 # These two profiles intentionally use a deterministic local mock agent. They
 # exercise the runner without contacting CCR, Anthropic, or an internal API.

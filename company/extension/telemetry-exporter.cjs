@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { randomBytes } = require("node:crypto");
 
 const usageBatchSize = 500;
 const requestLogGraceMs = 10_000;
@@ -22,9 +23,10 @@ function createTelemetryExporter(options) {
   let activePoll;
   let warned = false;
 
-  const poll = async () => {
+  const poll = async (pollOptions = {}) => {
     if (activePoll) return activePoll;
     activePoll = Promise.resolve().then(() => exportAvailableRows({
+      includeRecent: pollOptions.includeRecent === true,
       outputFile,
       pluginConfig,
       requestLogsDbFile,
@@ -53,12 +55,16 @@ function createTelemetryExporter(options) {
       if (timer) clearInterval(timer);
       timer = undefined;
       await activePoll;
+      let exportedRows;
+      do {
+        exportedRows = await poll({ includeRecent: true });
+      } while (exportedRows === usageBatchSize);
     }
   };
 }
 
 function exportAvailableRows(options) {
-  if (!fs.existsSync(options.usageDbFile)) return;
+  if (!fs.existsSync(options.usageDbFile)) return 0;
   const usageDatabase = openReadonlyDatabase(options.usageDbFile);
   if (!usageDatabase) throw new Error("Usage telemetry database is unavailable.");
   const requestLogDatabase = fs.existsSync(options.requestLogsDbFile)
@@ -66,8 +72,8 @@ function exportAvailableRows(options) {
     : undefined;
 
   try {
-    const lastUsageId = readStateInteger(options.store, "last_usage_id");
-    const completedBefore = new Date(Date.now() - requestLogGraceMs).toISOString();
+    const cursor = usageCursor(options.store, usageDatabase, options.usageDbFile);
+    const completedBefore = new Date(Date.now() - (options.includeRecent ? 0 : requestLogGraceMs)).toISOString();
     const rows = usageDatabase.prepare(`
       SELECT
         id,
@@ -81,30 +87,93 @@ function exportAvailableRows(options) {
         input_tokens,
         output_tokens,
         cache_read_tokens,
-        cache_write_tokens
+        cache_write_tokens,
+        total_tokens
       FROM usage_events
       WHERE id > ? AND created_at <= ?
       ORDER BY id ASC
       LIMIT ?
-    `).all(lastUsageId, completedBefore, usageBatchSize);
-    if (rows.length === 0) return;
+    `).all(cursor.lastUsageId, completedBefore, usageBatchSize);
+    if (rows.length === 0) return 0;
 
     const events = rows.map((usageRow) => {
-      const routeMetadata = readRouteMetadata(options.store, usageRow.request_id);
+      const routeMetadata = {
+        ...readRouteMetadata(options.store, usageRow.request_id),
+        ...readEvalMetadata(options.store, usageRow.request_id)
+      };
       const requestLog = readRequestLog(requestLogDatabase, usageRow.request_id);
-      return options.telemetry.buildTelemetryEvent(
+      const event = options.telemetry.buildTelemetryEvent(
         usageRow,
         routeMetadata,
         requestLog,
         options.pluginConfig,
         options.salt
       );
+      return { ...event, usage_event_id: `usage:${cursor.epoch}:${usageRow.id}` };
     });
     appendEvents(options.outputFile, events, options.telemetry);
     writeState(options.store, "last_usage_id", String(rows.at(-1).id));
+    return rows.length;
   } finally {
     requestLogDatabase?.close();
     usageDatabase.close();
+  }
+}
+
+function usageCursor(store, database, usageDbFile) {
+  const lastUsageId = readStateInteger(store, "last_usage_id");
+  const storedEpoch = readStateValue(store, "usage_db_epoch");
+  const epoch = validEpoch(storedEpoch) ? storedEpoch : newUsageEpoch();
+  const previousIdentity = readStateValue(store, "usage_db_identity");
+  const currentIdentity = usageDatabaseIdentity(usageDbFile);
+  const maximumRow = database.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM usage_events").get();
+  const parsedMaximum = Number(maximumRow?.max_id);
+  const maxUsageId = Number.isSafeInteger(parsedMaximum) && parsedMaximum >= 0 ? parsedMaximum : 0;
+  const reconciled = reconcileUsageCursor({
+    currentIdentity,
+    epoch,
+    lastUsageId,
+    maxUsageId,
+    nextEpoch: newUsageEpoch(),
+    previousIdentity
+  });
+  writeState(store, "usage_db_epoch", String(reconciled.epoch));
+  writeState(store, "usage_db_identity", currentIdentity);
+  if (reconciled.lastUsageId !== lastUsageId) {
+    writeState(store, "last_usage_id", String(reconciled.lastUsageId));
+  }
+  return reconciled;
+}
+
+function reconcileUsageCursor({
+  currentIdentity,
+  epoch,
+  lastUsageId,
+  maxUsageId,
+  nextEpoch,
+  previousIdentity
+}) {
+  const sourceChanged = Boolean(previousIdentity && previousIdentity !== currentIdentity);
+  const sequenceReset = maxUsageId < lastUsageId;
+  return sourceChanged || sequenceReset
+    ? { epoch: nextEpoch, lastUsageId: 0 }
+    : { epoch, lastUsageId };
+}
+
+function validEpoch(value) {
+  return typeof value === "string" && /^[a-f0-9]{16}$/.test(value);
+}
+
+function newUsageEpoch() {
+  return randomBytes(8).toString("hex");
+}
+
+function usageDatabaseIdentity(file) {
+  try {
+    const stat = fs.statSync(file);
+    return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+  } catch {
+    return "unavailable";
   }
 }
 
@@ -161,14 +230,27 @@ function readRouteMetadata(store, requestId) {
   return rows[0];
 }
 
+function readEvalMetadata(store, requestId) {
+  if (!nonEmptyString(requestId)) return undefined;
+  return queryPluginStore(store, `
+    SELECT eval_run_id, eval_case_id
+    FROM company_eval_metadata
+    WHERE request_id = ?
+    LIMIT 1
+  `, [requestId])[0];
+}
+
 function readStateInteger(store, key) {
-  const row = queryPluginStore(
+  const value = Number(readStateValue(store, key));
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function readStateValue(store, key) {
+  return queryPluginStore(
     store,
     "SELECT value FROM company_export_state WHERE key = ? LIMIT 1",
     [key]
-  )[0];
-  const value = Number(row?.value);
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  )[0]?.value;
 }
 
 function writeState(store, key, value) {
@@ -218,4 +300,4 @@ function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-module.exports = { createTelemetryExporter };
+module.exports = { createTelemetryExporter, reconcileUsageCursor };

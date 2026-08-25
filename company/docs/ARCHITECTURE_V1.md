@@ -91,10 +91,11 @@ CCR native usage storage를 call/token/status/latency source로 재사용한다.
 - route reason
 - manual override flag
 - requested/routed model identifier
+- eval에서만 Claude Code custom header로 전달되고 upstream 전에 제거되는 random run/case UUID
 
 Exporter는 `usage.sqlite`와 same-day request logs를 read-only로 읽어 allowlist field만 JSONL에 쓴다. Prompt, response, source code, file content, tool result, arbitrary header, endpoint, raw error는 복사하지 않는다. Request log body capture는 `none`이다.
 
-Request-log exporter가 실행되지 않았거나 fallback detail이 이미 정리된 경우 fallback은 `UNKNOWN`으로 남을 수 있다. Usage row가 장기 call count의 source of truth다.
+Request-log exporter가 실행되지 않았거나 fallback detail이 이미 정리된 경우 fallback은 evidence unavailable을 뜻하는 `null`로 남는다. Usage row가 장기 call count의 source of truth다.
 
 ## Cost semantics
 
@@ -103,7 +104,7 @@ Request-log exporter가 실행되지 않았거나 fallback detail이 이미 정�
 - Paid rate가 비어 있으면 `UNKNOWN`이며 public catalog 값을 임의로 대입하지 않는다.
 - Baseline은 named config(`sonnet_only` 또는 완전히 설정된 `role_map`)로만 계산한다.
 - Saving은 actual과 baseline이 모두 알려졌을 때만 계산한다.
-- Eval의 핵심 KPI는 `total Anthropic API cost / successful task count`다.
+- Eval의 핵심 KPI는 `correlated selected eval calls의 Anthropic API cost / successful task count`다. Random run/case UUID와 result 시작/완료 timestamp가 모두 일치해야 telemetry를 귀속하며, 격리된 CCR state에서 동시 일반 traffic 없이 실행해야 한다. Correlation/timestamp/event가 없으면 `UNKNOWN`이다.
 
 ## Failure behavior
 
@@ -112,7 +113,8 @@ Request-log exporter가 실행되지 않았거나 fallback detail이 이미 정�
 - Live doctor 403: permission/auth failure
 - Live doctor 429: rate-limited failure, connectivity PASS로 승격하지 않음
 - Live doctor 5xx: upstream server failure
-- Missing usage token fields: 0을 실제 token evidence로 해석하지 않고 validation limitation으로 기록
+- Total-only usage: total token KPI는 유지하지만 `token_usage_status=TOTAL_ONLY`로 기록하고 component-priced paid 비용은 `UNKNOWN`
+- Missing usage token fields: `token_usage_status=MISSING`으로 기록하고 token ratio와 paid baseline 비용을 `UNKNOWN`으로 유지
 - Missing paid price: `UNKNOWN`
 
 ## V1 이후 확장성

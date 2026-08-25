@@ -4,13 +4,18 @@ const { randomBytes } = require("node:crypto");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { createTelemetryExporter } = require("./telemetry-exporter.cjs");
+const evalRunHeader = "x-company-eval-run-id";
+const evalCaseHeader = "x-company-eval-case-id";
 
 module.exports = {
   async setup(ctx) {
     const pluginConfig = validatePluginConfig(ctx.pluginConfig);
-    const restoreRuntimeAuthEnvironment = registerRuntimeProviderAuth(ctx, pluginConfig.providers);
+    enforceBodyFreeRequestLogging(ctx.config, ctx.logger);
+    const restoreGatewayLoggingEnvironment = disableGatewayPayloadLogging();
+    let restoreRuntimeAuthEnvironment = () => {};
 
     try {
+      restoreRuntimeAuthEnvironment = registerRuntimeProviderAuth(ctx, pluginConfig.providers);
       const store = await ctx.openSqliteStore({
         filename: "company-v1-telemetry.sqlite",
         migrate(database) {
@@ -37,6 +42,11 @@ module.exports = {
             );
             CREATE INDEX IF NOT EXISTS company_route_metadata_timestamp_idx
             ON company_route_metadata(timestamp);
+            CREATE TABLE IF NOT EXISTS company_eval_metadata (
+              request_id TEXT PRIMARY KEY,
+              eval_run_id TEXT NOT NULL,
+              eval_case_id TEXT NOT NULL
+            );
           `);
         }
       });
@@ -49,17 +59,26 @@ module.exports = {
       ctx.registerGatewayRequestTransform({
         id: "company-v1-safe-route-metadata",
         transform(input) {
-          if (!telemetryIsEnabled) return false;
-          try {
-            const metadata = telemetry.deriveRouteMetadata(input, pluginConfig, salt);
-            storeRouteMetadata(store, metadata);
-          } catch {
-            if (!metadataWarningWritten) {
-              metadataWarningWritten = true;
-              ctx.logger.warn("A privacy-safe route metadata record could not be stored.");
+          if (telemetryIsEnabled) {
+            try {
+              const metadata = telemetry.deriveRouteMetadata(input, pluginConfig, salt, {
+                evalCaseId: requestHeader(input?.headers, evalCaseHeader),
+                evalRunId: requestHeader(input?.headers, evalRunHeader)
+              });
+              storeRouteMetadata(store, metadata);
+            } catch {
+              if (!metadataWarningWritten) {
+                metadataWarningWritten = true;
+                ctx.logger.warn("A privacy-safe route metadata record could not be stored.");
+              }
             }
           }
-          return false;
+          return {
+            headers: {
+              [evalCaseHeader]: null,
+              [evalRunHeader]: null
+            }
+          };
         }
       });
 
@@ -75,16 +94,49 @@ module.exports = {
           try {
             await exporter.stop();
           } finally {
-            restoreRuntimeAuthEnvironment();
+            try {
+              restoreRuntimeAuthEnvironment();
+            } finally {
+              restoreGatewayLoggingEnvironment();
+            }
           }
         }
       };
     } catch (error) {
       restoreRuntimeAuthEnvironment();
+      // Plugin startup failures are non-fatal to CCR. Keep payload logging
+      // disabled in this process so a gateway that continues cannot emit a
+      // prompt or internal endpoint before the configuration is corrected.
       throw error;
     }
   }
 };
+
+function enforceBodyFreeRequestLogging(config, logger) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("Company V1 requires a CCR configuration snapshot before the extension can start.");
+  }
+  if (!config.observability || typeof config.observability !== "object" || Array.isArray(config.observability)) {
+    config.observability = {};
+  }
+  if (config.observability.requestLogBodyCapture !== "none") {
+    config.observability.requestLogBodyCapture = "none";
+    logger?.warn?.("Company V1 disabled CCR request/response body capture in memory; persist requestLogBodyCapture=none.");
+  }
+}
+
+function disableGatewayPayloadLogging() {
+  const names = ["GATEWAY_LOG_ENABLED", "GATEWAY_LOG_LEVEL"];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  process.env.GATEWAY_LOG_ENABLED = "false";
+  process.env.GATEWAY_LOG_LEVEL = "silent";
+  return () => {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+}
 
 function registerRuntimeProviderAuth(ctx, providers) {
   const secrets = providers.map((provider) => {
@@ -194,6 +246,15 @@ function storeRouteMetadata(store, metadata) {
     metadata.provider,
     metadata.localOrPaid
   ]);
+  if (metadata.evalRunId && metadata.evalCaseId) {
+    store.exec(`
+      INSERT INTO company_eval_metadata (request_id, eval_run_id, eval_case_id)
+      VALUES (?, ?, ?)
+      ON CONFLICT(request_id) DO UPDATE SET
+        eval_run_id = excluded.eval_run_id,
+        eval_case_id = excluded.eval_case_id
+    `, [metadata.requestId, metadata.evalRunId, metadata.evalCaseId]);
+  }
 }
 
 function resolveSessionSalt(store) {
@@ -248,6 +309,14 @@ function safeName(value, label) {
     throw new Error(`Company extension ${label} is invalid.`);
   }
   return value.trim();
+}
+
+function requestHeader(headers, name) {
+  if (!headers || typeof headers !== "object" || Array.isArray(headers)) return undefined;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name && typeof value === "string") return value.trim();
+  }
+  return undefined;
 }
 
 function slug(value) {

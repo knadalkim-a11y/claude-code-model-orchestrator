@@ -14,6 +14,7 @@ import {
 
 const require = createRequire(import.meta.url);
 const extension = require("../extension/index.cjs");
+const { reconcileUsageCursor } = require("../extension/telemetry-exporter.cjs");
 
 const pluginConfig = {
   apiVersion: 1,
@@ -73,17 +74,24 @@ test("extension injects runtime credentials only through the provider auth plugi
   const previousKey = process.env.TEST_COMPANY_RUNTIME_KEY;
   const previousHeader = process.env.COMPANY_CCR_BEARER_TEST_COMPANY_RUNTIME_KEY;
   const previousTelemetry = process.env.COMPANY_TELEMETRY_ENABLED;
+  const previousGatewayLogEnabled = process.env.GATEWAY_LOG_ENABLED;
+  const previousGatewayLogLevel = process.env.GATEWAY_LOG_LEVEL;
   process.env.TEST_COMPANY_RUNTIME_KEY = "synthetic-runtime-key";
   process.env.COMPANY_TELEMETRY_ENABLED = "false";
+  process.env.GATEWAY_LOG_ENABLED = "true";
+  process.env.GATEWAY_LOG_LEVEL = "debug";
   t.after(() => {
     restoreEnv("TEST_COMPANY_RUNTIME_KEY", previousKey);
     restoreEnv("COMPANY_CCR_BEARER_TEST_COMPANY_RUNTIME_KEY", previousHeader);
     restoreEnv("COMPANY_TELEMETRY_ENABLED", previousTelemetry);
+    restoreEnv("GATEWAY_LOG_ENABLED", previousGatewayLogEnabled);
+    restoreEnv("GATEWAY_LOG_LEVEL", previousGatewayLogLevel);
   });
 
   const providerPlugins = [];
   const transforms = [];
   const registration = await extension.setup({
+    config: { observability: { requestLogBodyCapture: "none" } },
     async openSqliteStore(options) {
       options.migrate({ exec() {} });
       return { exec() { return []; } };
@@ -115,12 +123,117 @@ test("extension injects runtime credentials only through the provider auth plugi
     providerName: "Synthetic Provider"
   });
   assert.equal(transforms.length, 1);
-  assert.equal(transforms[0].transform({}), false);
+  assert.deepEqual(transforms[0].transform({
+    headers: {
+      "x-company-eval-case-id": "22222222-2222-4222-8222-222222222222",
+      "x-company-eval-run-id": "11111111-1111-4111-8111-111111111111"
+    }
+  }), {
+    headers: {
+      "x-company-eval-case-id": null,
+      "x-company-eval-run-id": null
+    }
+  });
   assert.equal(process.env.COMPANY_CCR_BEARER_TEST_COMPANY_RUNTIME_KEY, "Bearer synthetic-runtime-key");
   assert.equal(JSON.stringify(providerPlugins).includes("synthetic-runtime-key"), false);
   assert.equal(JSON.stringify(transforms).includes("synthetic-runtime-key"), false);
+  assert.equal(process.env.GATEWAY_LOG_ENABLED, "false");
+  assert.equal(process.env.GATEWAY_LOG_LEVEL, "silent");
   await registration.stop();
   assert.equal(process.env.COMPANY_CCR_BEARER_TEST_COMPANY_RUNTIME_KEY, previousHeader);
+  assert.equal(process.env.GATEWAY_LOG_ENABLED, "true");
+  assert.equal(process.env.GATEWAY_LOG_LEVEL, "debug");
+});
+
+test("extension forces CCR request-log body capture off for an existing config", async (t) => {
+  const previousKey = process.env.TEST_COMPANY_PRIVACY_KEY;
+  const previousTelemetry = process.env.COMPANY_TELEMETRY_ENABLED;
+  process.env.TEST_COMPANY_PRIVACY_KEY = "synthetic-privacy-key";
+  process.env.COMPANY_TELEMETRY_ENABLED = "false";
+  t.after(() => {
+    restoreEnv("TEST_COMPANY_PRIVACY_KEY", previousKey);
+    restoreEnv("COMPANY_TELEMETRY_ENABLED", previousTelemetry);
+  });
+  const config = { observability: { requestLogBodyCapture: "all" } };
+  const warnings = [];
+  const registration = await extension.setup({
+    config,
+    async openSqliteStore(options) {
+      options.migrate({ exec() {} });
+      return { exec() { return []; } };
+    },
+    logger: { warn(message) { warnings.push(message); } },
+    paths: { dataDir: "/not-read-when-disabled", pluginDataDir: "/not-written-when-disabled" },
+    pluginConfig: {
+      apiVersion: 1,
+      models: {},
+      profiles: {},
+      providers: [{ apiKeyEnv: "TEST_COMPANY_PRIVACY_KEY", auth: "bearer", name: "Synthetic Provider" }],
+      roles: {},
+      telemetry: { enabledEnv: "COMPANY_TELEMETRY_ENABLED" }
+    },
+    registerCoreGatewayProviderPlugin() {},
+    registerGatewayRequestTransform() {}
+  });
+  assert.equal(config.observability.requestLogBodyCapture, "none");
+  assert.equal(warnings.length, 1);
+  await registration.stop();
+});
+
+test("extension records per-request eval correlation and strips it before upstream", async (t) => {
+  const previousKey = process.env.TEST_COMPANY_CORRELATION_KEY;
+  const previousTelemetry = process.env.COMPANY_TELEMETRY_ENABLED;
+  process.env.TEST_COMPANY_CORRELATION_KEY = "synthetic-correlation-key";
+  process.env.COMPANY_TELEMETRY_ENABLED = "true";
+  t.after(() => {
+    restoreEnv("TEST_COMPANY_CORRELATION_KEY", previousKey);
+    restoreEnv("COMPANY_TELEMETRY_ENABLED", previousTelemetry);
+  });
+  const statements = [];
+  const transforms = [];
+  const registration = await extension.setup({
+    config: { observability: { requestLogBodyCapture: "none" } },
+    async openSqliteStore(options) {
+      options.migrate({ exec() {} });
+      return {
+        exec(sql, params = []) {
+          statements.push({ params, sql });
+          return [];
+        }
+      };
+    },
+    logger: { warn() {} },
+    paths: { dataDir: "/not-read-in-correlation-test", pluginDataDir: "/not-written-in-correlation-test" },
+    pluginConfig: {
+      ...pluginConfig,
+      providers: [{ apiKeyEnv: "TEST_COMPANY_CORRELATION_KEY", auth: "bearer", name: "Company Internal" }],
+      telemetry: { enabledEnv: "COMPANY_TELEMETRY_ENABLED" }
+    },
+    registerCoreGatewayProviderPlugin() {},
+    registerGatewayRequestTransform(transform) { transforms.push(transform); }
+  });
+  const evalRunId = "11111111-1111-4111-8111-111111111111";
+  const evalCaseId = "22222222-2222-4222-8222-222222222222";
+  const result = transforms[0].transform({
+    body: { model: "Fusion/LOCAL_CODE" },
+    headers: {
+      "x-auth-api-key-id": "profile:company-v1-static",
+      "x-company-eval-case-id": evalCaseId,
+      "x-company-eval-run-id": evalRunId
+    },
+    requestId: "request-correlated",
+    routedModel: "Company Internal/glm-runtime-id"
+  });
+
+  assert.deepEqual(result, {
+    headers: {
+      "x-company-eval-case-id": null,
+      "x-company-eval-run-id": null
+    }
+  });
+  const evalInsert = statements.find((statement) => statement.sql.includes("INSERT INTO company_eval_metadata"));
+  assert.deepEqual(evalInsert?.params, ["request-correlated", evalRunId, evalCaseId]);
+  await registration.stop();
 });
 
 test("missing provider credentials report only the environment variable name", async (t) => {
@@ -128,6 +241,7 @@ test("missing provider credentials report only the environment variable name", a
   delete process.env.TEST_COMPANY_MISSING_KEY;
   t.after(() => restoreEnv("TEST_COMPANY_MISSING_KEY", previous));
   await assert.rejects(() => extension.setup({
+    config: { observability: { requestLogBodyCapture: "none" } },
     pluginConfig: {
       apiVersion: 1,
       providers: [{ apiKeyEnv: "TEST_COMPANY_MISSING_KEY", auth: "x-api-key", name: "Synthetic Provider" }]
@@ -138,6 +252,33 @@ test("missing provider credentials report only the environment variable name", a
   }), {
     message: "Missing required environment variable: TEST_COMPANY_MISSING_KEY."
   });
+});
+
+test("usage cursor increments its epoch after a database replacement or id reset", () => {
+  assert.deepEqual(reconcileUsageCursor({
+    currentIdentity: "database-a",
+    epoch: "aaaaaaaaaaaaaaaa",
+    lastUsageId: 10,
+    maxUsageId: 12,
+    nextEpoch: "bbbbbbbbbbbbbbbb",
+    previousIdentity: "database-a"
+  }), { epoch: "aaaaaaaaaaaaaaaa", lastUsageId: 10 });
+  assert.deepEqual(reconcileUsageCursor({
+    currentIdentity: "database-b",
+    epoch: "aaaaaaaaaaaaaaaa",
+    lastUsageId: 10,
+    maxUsageId: 20,
+    nextEpoch: "bbbbbbbbbbbbbbbb",
+    previousIdentity: "database-a"
+  }), { epoch: "bbbbbbbbbbbbbbbb", lastUsageId: 0 });
+  assert.deepEqual(reconcileUsageCursor({
+    currentIdentity: "database-a",
+    epoch: "aaaaaaaaaaaaaaaa",
+    lastUsageId: 10,
+    maxUsageId: 2,
+    nextEpoch: "bbbbbbbbbbbbbbbb",
+    previousIdentity: "database-a"
+  }), { epoch: "bbbbbbbbbbbbbbbb", lastUsageId: 0 });
 });
 
 test("session hashes are deterministic, salted, and do not reveal the session", () => {
@@ -167,6 +308,8 @@ test("route metadata recognizes static roles without storing request content", (
   }, pluginConfig, "test-salt", { now: "2026-01-02T03:04:05.000Z" });
 
   assert.deepEqual(metadata, {
+    evalCaseId: null,
+    evalRunId: null,
     localOrPaid: "local",
     logicalRole: "LOCAL_CODE",
     manualOverride: false,
@@ -208,8 +351,8 @@ test("manual and baseline profiles have explicit safe route reasons", () => {
     requestId: "request-static-physical"
   }, pluginConfig, "test-salt");
   assert.equal(staticPhysical.logicalRole, "LOCAL_CODE");
-  assert.equal(staticPhysical.manualOverride, false);
-  assert.equal(staticPhysical.routeReason, "v1_static_policy");
+  assert.equal(staticPhysical.manualOverride, true);
+  assert.equal(staticPhysical.routeReason, "manual_override");
 });
 
 test("HTTP errors are classified without retaining raw errors", () => {
@@ -245,13 +388,19 @@ test("cost uses explicit prices, keeps missing paid prices UNKNOWN, and makes lo
 
 test("telemetry events export only the privacy-safe schema", () => {
   const secret = "secret-value-that-must-not-appear";
+  const evalRunId = "11111111-1111-4111-8111-111111111111";
+  const evalCaseId = "22222222-2222-4222-8222-222222222222";
   const metadata = deriveRouteMetadata({
     body: { model: "Fusion/LOCAL_CODE", prompt: secret },
     headers: { authorization: secret, "x-auth-api-key-id": "profile:company-v1-static" },
     requestId: "request-telemetry",
     routedModel: "Company Internal/glm-runtime-id",
     sessionId: secret
-  }, pluginConfig, "test-salt", { now: "2026-01-02T03:04:05.000Z" });
+  }, pluginConfig, "test-salt", {
+    evalCaseId,
+    evalRunId,
+    now: "2026-01-02T03:04:05.000Z"
+  });
   const event = buildTelemetryEvent({
     cache_read_tokens: 30,
     cache_write_tokens: 40,
@@ -283,8 +432,12 @@ test("telemetry events export only the privacy-safe schema", () => {
   assert.equal(serialized.includes(secret), false);
   assert.equal(parsed.schema_version, 1);
   assert.equal(parsed.usage_event_id, "usage:17");
+  assert.equal(parsed.eval_run_id, evalRunId);
+  assert.equal(parsed.eval_case_id, evalCaseId);
   assert.equal(parsed.actual_model, "internal_glm");
   assert.equal(parsed.local_or_paid, "local");
+  assert.equal(parsed.total_tokens, 100);
+  assert.equal(parsed.token_usage_status, "OBSERVED");
   assert.equal(parsed.estimated_api_cost, 0);
   assert.equal(parsed.error_type, "HTTP_5XX");
   assert.equal(parsed.fallback, true);
@@ -317,6 +470,59 @@ test("unavailable fallback evidence and paid pricing remain explicitly unknown",
 
   assert.equal(event.fallback, null);
   assert.equal(event.fallback_reason, null);
+  assert.equal(event.token_usage_status, "MISSING");
+  assert.equal(event.estimated_api_cost, UNKNOWN_COST);
+});
+
+test("missing paid usage remains UNKNOWN even when every price is configured", () => {
+  const configuredPlugin = structuredClone(pluginConfig);
+  configuredPlugin.models.claude_sonnet.pricing = {
+    cacheReadPerMillion: 1,
+    cacheWritePerMillion: 1,
+    inputPerMillion: 1,
+    outputPerMillion: 1
+  };
+  const event = buildTelemetryEvent({
+    created_at: "2026-01-02T03:04:06.000Z",
+    id: 19,
+    model: "claude-sonnet-runtime-id",
+    request_id: "request-paid-missing-usage",
+    status_code: 200
+  }, {
+    logicalRole: "PAID_BALANCED",
+    modelKey: "claude_sonnet",
+    provider: "Anthropic Paid",
+    requestId: "request-paid-missing-usage"
+  }, undefined, configuredPlugin, "test-salt");
+
+  assert.equal(event.token_usage_status, "MISSING");
+  assert.equal(event.estimated_api_cost, UNKNOWN_COST);
+});
+
+test("total-only usage preserves the total but cannot fabricate paid component cost", () => {
+  const configuredPlugin = structuredClone(pluginConfig);
+  configuredPlugin.models.claude_sonnet.pricing = {
+    cacheReadPerMillion: 1,
+    cacheWritePerMillion: 1,
+    inputPerMillion: 1,
+    outputPerMillion: 1
+  };
+  const event = buildTelemetryEvent({
+    created_at: "2026-01-02T03:04:06.000Z",
+    id: 20,
+    model: "claude-sonnet-runtime-id",
+    request_id: "request-paid-total-only",
+    status_code: 200,
+    total_tokens: 123
+  }, {
+    logicalRole: "PAID_BALANCED",
+    modelKey: "claude_sonnet",
+    provider: "Anthropic Paid",
+    requestId: "request-paid-total-only"
+  }, undefined, configuredPlugin, "test-salt");
+
+  assert.equal(event.total_tokens, 123);
+  assert.equal(event.token_usage_status, "TOTAL_ONLY");
   assert.equal(event.estimated_api_cost, UNKNOWN_COST);
 });
 

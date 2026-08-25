@@ -193,7 +193,7 @@ Force profile은 default/Haiku/Sonnet/Opus와 `CLAUDE_CODE_SUBAGENT_MODEL`을 �
 Wrapper extension은 explicit permission을 가진 trusted local JavaScript이다. V1에서 사용하는 공식 surface:
 
 - `registerCoreGatewayProviderPlugin`: environment-derived auth header를 in-memory로 등록
-- `registerGatewayRequestTransform`: request ID, routed model, session ID로 body-free metadata 기록
+- `registerGatewayRequestTransform`: request ID, routed model, session ID로 body-free metadata를 기록하고 eval correlation header를 upstream 전에 제거
 - `openSqliteStore`: salted session hash와 exporter cursor 저장
 - stop hook: telemetry flush
 
@@ -203,7 +203,9 @@ Extension에는 post-response callback이 없다. 따라서 completion token/sta
 
 - `packages/core/src/plugins/service.ts`
 - `packages/core/src/plugins/backend-service.ts`
+- `packages/core/src/profiles/launch-service.ts`와 `packages/cli/src/cli.ts` (profile launcher가 process environment를 Claude Code child에 전달)
 - `docs/src/content/docs/en/configuration/extensions.md`
+- [Claude Code environment variables (`ANTHROPIC_CUSTOM_HEADERS`)](https://code.claude.com/docs/en/env-vars)
 
 ## Configuration과 secret handling
 
