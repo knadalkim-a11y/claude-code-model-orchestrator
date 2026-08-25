@@ -136,6 +136,12 @@ test("resolved endpoint cannot carry credentials or query secrets", () => {
 
 test("setup parser rejects missing values and writer refuses SQLite state", () => {
   assert.throws(() => parseSetupArgs(["--models"]), /requires a path/);
+  if (process.platform !== "win32") {
+    assert.equal(
+      parseSetupArgs([], { CCR_INTERNAL_HOME_DIR: "/tmp/company-ccr-home" }).output,
+      "/tmp/company-ccr-home/.claude-code-router/config.json"
+    );
+  }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "company-setup-"));
   fs.writeFileSync(path.join(temporary, "config.sqlite"), "occupied");
   assert.throws(

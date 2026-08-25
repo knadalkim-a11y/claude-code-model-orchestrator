@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -20,11 +21,19 @@ function optionValue(argv, name, fallback) {
 
 export function routeExplanation(argv = process.argv.slice(2), env = process.env) {
   const definition = loadCompanyDefinition({
-    models: optionValue(argv, "--models", path.join(companyDir, "config", "models.example.yaml")),
-    policy: optionValue(argv, "--policy", path.join(companyDir, "config", "policy.v1.example.yaml")),
-    pricing: optionValue(argv, "--pricing", path.join(companyDir, "config", "pricing.example.yaml"))
+    models: optionValue(argv, "--models", resolveConfigPath(env.COMPANY_MODELS_CONFIG, "models.local.yaml", "models.example.yaml")),
+    policy: optionValue(argv, "--policy", resolveConfigPath(env.COMPANY_POLICY_CONFIG, "policy.v1.local.yaml", "policy.v1.example.yaml")),
+    pricing: optionValue(argv, "--pricing", resolveConfigPath(env.COMPANY_PRICING_CONFIG, "pricing.local.yaml", "pricing.example.yaml"))
   });
   return explainCompanyRoles(definition, env);
+}
+
+function resolveConfigPath(environmentValue, localName, exampleName) {
+  if (typeof environmentValue === "string" && environmentValue.trim()) {
+    return path.resolve(environmentValue.trim());
+  }
+  const localPath = path.join(companyDir, "config", localName);
+  return fs.existsSync(localPath) ? localPath : path.join(companyDir, "config", exampleName);
 }
 
 export function runRouteExplain(argv = process.argv.slice(2), env = process.env) {

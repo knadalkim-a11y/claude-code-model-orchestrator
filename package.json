@@ -30,6 +30,13 @@
     "access": "public"
   },
   "scripts": {
+    "company:setup": "node --env-file-if-exists=.env company/scripts/setup.mjs",
+    "company:start": "node --env-file-if-exists=.env company/scripts/start.mjs",
+    "company:doctor": "node --env-file-if-exists=.env company/scripts/doctor.mjs",
+    "company:report": "node --env-file-if-exists=.env company/scripts/report.mjs",
+    "company:eval": "node --env-file-if-exists=.env company/eval/runner/cli.mjs",
+    "company:route-explain": "node --env-file-if-exists=.env company/scripts/route-explain.mjs",
+    "company:test": "node --test company/test/*.test.mjs",
     "dev": "npm run dev:cli",
     "dev:ui": "node build/dev.mjs ui",
     "dev:cli": "node build/dev.mjs cli",

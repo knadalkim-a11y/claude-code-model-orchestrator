@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
@@ -21,10 +22,7 @@ try {
     process.stdout.write(helpText());
     process.exitCode = 0;
   } else {
-    const telemetryPath = options.telemetry || process.env.COMPANY_TELEMETRY_PATH;
-    if (!telemetryPath) {
-      throw new ReportInputError("Set COMPANY_TELEMETRY_PATH or pass --telemetry <path>.");
-    }
+    const telemetryPath = resolveTelemetryPath(options.telemetry || process.env.COMPANY_TELEMETRY_PATH);
     const modelsDefinition = readYaml(options.models, "models config");
     const policyDefinition = readYaml(options.policy, "policy config");
     const pricingDefinition = readYaml(options.pricing, "pricing config");
@@ -57,9 +55,9 @@ try {
 function parseArguments(argv) {
   const options = {
     baseline: "sonnet_only",
-    models: path.join(companyDirectory, "config", "models.example.yaml"),
-    policy: path.join(companyDirectory, "config", "policy.v1.example.yaml"),
-    pricing: path.join(companyDirectory, "config", "pricing.example.yaml")
+    models: resolveConfigPath(process.env.COMPANY_MODELS_CONFIG, "models.local.yaml", "models.example.yaml"),
+    policy: resolveConfigPath(process.env.COMPANY_POLICY_CONFIG, "policy.v1.local.yaml", "policy.v1.example.yaml"),
+    pricing: resolveConfigPath(process.env.COMPANY_PRICING_CONFIG, "pricing.local.yaml", "pricing.example.yaml")
   };
   const valueOptions = new Set([
     "--telemetry", "--models", "--policy", "--pricing", "--baseline",
@@ -95,6 +93,38 @@ function parseArguments(argv) {
   return options;
 }
 
+function resolveConfigPath(environmentValue, localName, exampleName) {
+  if (typeof environmentValue === "string" && environmentValue.trim()) {
+    return path.resolve(environmentValue.trim());
+  }
+  const localPath = path.join(companyDirectory, "config", localName);
+  return fs.existsSync(localPath) ? localPath : path.join(companyDirectory, "config", exampleName);
+}
+
+function resolveTelemetryPath(configuredValue) {
+  const pluginDataDirectory = path.join(resolveCcrDataDirectory(), "plugins", "company-v1-orchestrator");
+  if (typeof configuredValue === "string" && configuredValue.trim()) {
+    const configuredPath = configuredValue.trim();
+    return path.isAbsolute(configuredPath)
+      ? configuredPath
+      : path.resolve(pluginDataDirectory, configuredPath);
+  }
+  return path.join(pluginDataDirectory, "telemetry.jsonl");
+}
+
+function resolveCcrDataDirectory() {
+  const explicitData = process.env.CCR_INTERNAL_USER_DATA_DIR?.trim();
+  if (explicitData) return path.resolve(explicitData);
+  if (process.platform === "win32") {
+    const appData = process.env.CCR_INTERNAL_APP_DATA_DIR?.trim() ||
+      process.env.APPDATA || process.env.LOCALAPPDATA ||
+      (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, "AppData", "Roaming") : os.homedir());
+    return path.join(appData, "claude-code-router");
+  }
+  const runtimeHome = process.env.CCR_INTERNAL_HOME_DIR?.trim() || os.homedir();
+  return path.join(runtimeHome, ".claude-code-router", "app-data");
+}
+
 function readYaml(filePath, label) {
   try {
     const value = yaml.load(fs.readFileSync(filePath, "utf8"));
@@ -108,7 +138,7 @@ function readYaml(filePath, label) {
 function helpText() {
   return `Usage: node company/scripts/report.mjs [options]\n\n` +
     `Options:\n` +
-    `  --telemetry <path>     Telemetry JSONL (or COMPANY_TELEMETRY_PATH)\n` +
+    `  --telemetry <path>     Telemetry JSONL (default: CCR plugin data file)\n` +
     `  --models <path>        Models YAML\n` +
     `  --policy <path>        V1 policy YAML\n` +
     `  --pricing <path>       Explicit pricing and baselines YAML\n` +

@@ -17,14 +17,14 @@ import {
 const companyDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const projectRoot = path.resolve(companyDir, "..");
 
-export function parseSetupArgs(argv) {
+export function parseSetupArgs(argv, env = process.env) {
   const options = {
     check: false,
     force: false,
-    models: path.join(companyDir, "config", "models.example.yaml"),
-    output: path.join(os.homedir(), ".claude-code-router", "config.json"),
-    policy: path.join(companyDir, "config", "policy.v1.example.yaml"),
-    pricing: path.join(companyDir, "config", "pricing.example.yaml")
+    models: resolveConfigPath(env.COMPANY_MODELS_CONFIG, "models.local.yaml", "models.example.yaml"),
+    output: defaultCcrConfigFile(env),
+    policy: resolveConfigPath(env.COMPANY_POLICY_CONFIG, "policy.v1.local.yaml", "policy.v1.example.yaml"),
+    pricing: resolveConfigPath(env.COMPANY_PRICING_CONFIG, "pricing.local.yaml", "pricing.example.yaml")
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -51,6 +51,24 @@ export function parseSetupArgs(argv) {
     throw new CompanyConfigError(`Unknown option: ${argument}`);
   }
   return options;
+}
+
+function resolveConfigPath(environmentValue, localName, exampleName) {
+  if (typeof environmentValue === "string" && environmentValue.trim()) {
+    return path.resolve(environmentValue.trim());
+  }
+  const localPath = path.join(companyDir, "config", localName);
+  return fs.existsSync(localPath) ? localPath : path.join(companyDir, "config", exampleName);
+}
+
+function defaultCcrConfigFile(env) {
+  if (process.platform === "win32") {
+    const appData = env.CCR_INTERNAL_APP_DATA_DIR?.trim() || env.APPDATA || env.LOCALAPPDATA ||
+      (env.USERPROFILE ? path.join(env.USERPROFILE, "AppData", "Roaming") : os.homedir());
+    return path.join(appData, "claude-code-router", "config.json");
+  }
+  const runtimeHome = env.CCR_INTERNAL_HOME_DIR?.trim() || os.homedir();
+  return path.join(runtimeHome, ".claude-code-router", "config.json");
 }
 
 export function prepareSetup(options, env = process.env) {
@@ -107,7 +125,7 @@ function printHelp() {
 }
 
 export function runSetup(argv = process.argv.slice(2), env = process.env) {
-  const options = parseSetupArgs(argv);
+  const options = parseSetupArgs(argv, env);
   if (options.help) {
     printHelp();
     return 0;
