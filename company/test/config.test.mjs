@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import yaml from "js-yaml";
+import {
+  CompanyConfigError,
+  loadCompanyDefinition,
+  materializeCompanyDefinition
+} from "../lib/definition.mjs";
+import {
+  assertGeneratedConfigContainsNoSecrets,
+  buildCcrLegacyConfig
+} from "../lib/compiler.mjs";
+import { parseSetupArgs, writeSetupConfig } from "../scripts/setup.mjs";
+
+const companyDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const paths = {
+  models: path.join(companyDir, "config", "models.example.yaml"),
+  policy: path.join(companyDir, "config", "policy.v1.example.yaml"),
+  pricing: path.join(companyDir, "config", "pricing.example.yaml")
+};
+const env = {
+  ANTHROPIC_API_KEY: "paid-test-secret",
+  ANTHROPIC_OPUS_MODEL_ID: "paid-opus-id",
+  ANTHROPIC_SONNET_MODEL_ID: "paid-sonnet-id",
+  INTERNAL_GEMMA_MODEL_ID: "local-gemma-id",
+  INTERNAL_GLM_MODEL_ID: "local-glm-id",
+  INTERNAL_LLM_API_KEY: "internal-test-secret",
+  INTERNAL_LLM_BASE_URL: "https://internal.invalid/v1"
+};
+
+function compile(testEnv = env) {
+  const definition = loadCompanyDefinition(paths);
+  const materialized = materializeCompanyDefinition(definition, testEnv);
+  const config = buildCcrLegacyConfig(materialized, {
+    extensionModulePath: path.join(companyDir, "extension", "index.cjs")
+  });
+  return { config, definition, materialized };
+}
+
+test("logical roles materialize separately from physical model ids", () => {
+  const { materialized } = compile();
+  assert.equal(materialized.roles.LOCAL_FAST.modelKey, "internal_gemma");
+  assert.equal(materialized.roles.LOCAL_CODE.modelKey, "internal_glm");
+  assert.equal(materialized.roles.PAID_BALANCED.selector, "Fusion/PAID_BALANCED");
+  assert.equal(materialized.roles.LOCAL_CODE.model.selector, "Company Internal/local-glm-id");
+});
+
+test("candidate order can swap GLM and Gemma without code changes", () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "company-policy-"));
+  const policy = yaml.load(fs.readFileSync(paths.policy, "utf8"));
+  policy.roles.LOCAL_FAST.candidates = ["internal_glm", "internal_gemma"];
+  const policyPath = path.join(temporary, "policy.yaml");
+  fs.writeFileSync(policyPath, yaml.dump(policy));
+  const definition = loadCompanyDefinition({ ...paths, policy: policyPath });
+  const materialized = materializeCompanyDefinition(definition, env);
+  assert.equal(materialized.roles.LOCAL_FAST.modelKey, "internal_glm");
+});
+
+test("generated config keeps credentials out of persistent provider fields", () => {
+  const { config, materialized } = compile();
+  assertGeneratedConfigContainsNoSecrets(config, materialized, env);
+  assert.ok(config.Providers.every((provider) => provider.api_key === ""));
+  const serialized = JSON.stringify(config);
+  assert.equal(serialized.includes(env.INTERNAL_LLM_API_KEY), false);
+  assert.equal(serialized.includes(env.ANTHROPIC_API_KEY), false);
+  assert.equal(config.observability.requestLogBodyCapture, "none");
+});
+
+test("static profile uses opusplan aliases without a rewrite rule", () => {
+  const { config } = compile();
+  const profile = config.profile.profiles.find((item) => item.id === "company-v1-static");
+  assert.equal(profile.model, "");
+  assert.equal(profile.haikuModel, "Fusion/LOCAL_FAST");
+  assert.equal(profile.sonnetModel, "Fusion/LOCAL_CODE");
+  assert.equal(profile.opusModel, "Fusion/PAID_STRONG");
+  assert.deepEqual(profile.routing.rules, []);
+  assert.deepEqual(config.Router.rules, []);
+  assert.equal(config.Router.fallback.mode, "off");
+});
+
+test("force profiles pin main, tier aliases, and subagents", () => {
+  const { config } = compile();
+  const profile = config.profile.profiles.find((item) => item.id === "company-force-local-glm");
+  assert.equal(profile.model, "Company Internal/local-glm-id");
+  assert.equal(profile.haikuModel, profile.model);
+  assert.equal(profile.sonnetModel, profile.model);
+  assert.equal(profile.opusModel, profile.model);
+  assert.equal(profile.env.CLAUDE_CODE_SUBAGENT_MODEL, profile.model);
+});
+
+test("missing env errors name variables but never expose adjacent values", () => {
+  const definition = loadCompanyDefinition(paths);
+  assert.throws(
+    () => materializeCompanyDefinition(definition, { INTERNAL_LLM_API_KEY: "must-not-leak" }),
+    (error) => {
+      assert.ok(error instanceof CompanyConfigError);
+      assert.match(error.message, /INTERNAL_LLM_BASE_URL/);
+      assert.equal(error.message.includes("must-not-leak"), false);
+      return true;
+    }
+  );
+});
+
+test("local endpoint and model literals are rejected", () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "company-models-"));
+  const models = yaml.load(fs.readFileSync(paths.models, "utf8"));
+  models.providers.internal.base_url = "https://should-not-be-committed.invalid";
+  delete models.providers.internal.base_url_env;
+  const modelsPath = path.join(temporary, "models.yaml");
+  fs.writeFileSync(modelsPath, yaml.dump(models));
+  assert.throws(
+    () => loadCompanyDefinition({ ...paths, models: modelsPath }),
+    /must use base_url_env/
+  );
+});
+
+test("setup parser rejects missing values and writer refuses SQLite state", () => {
+  assert.throws(() => parseSetupArgs(["--models"]), /requires a path/);
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "company-setup-"));
+  fs.writeFileSync(path.join(temporary, "config.sqlite"), "occupied");
+  assert.throws(
+    () => writeSetupConfig(path.join(temporary, "config.json"), {}),
+    /will not overwrite/
+  );
+});

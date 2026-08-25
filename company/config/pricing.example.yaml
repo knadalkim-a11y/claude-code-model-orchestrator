@@ -1,0 +1,41 @@
+version: 1
+
+# Local models are always API-cost zero. Paid prices are intentionally blank:
+# populate an untracked *.local.yaml file or another external config at setup.
+pricing:
+  internal_glm:
+    input_per_million: 0
+    output_per_million: 0
+    cache_read_per_million: 0
+    cache_write_per_million: 0
+
+  internal_gemma:
+    input_per_million: 0
+    output_per_million: 0
+    cache_read_per_million: 0
+    cache_write_per_million: 0
+
+  claude_sonnet:
+    input_per_million:
+    output_per_million:
+    cache_read_per_million:
+    cache_write_per_million:
+
+  claude_opus:
+    input_per_million:
+    output_per_million:
+    cache_read_per_million:
+    cache_write_per_million:
+
+baselines:
+  sonnet_only:
+    strategy: model
+    model: claude_sonnet
+
+  existing_policy:
+    strategy: role_map
+    roles:
+      LOCAL_FAST:
+      LOCAL_CODE:
+      PAID_BALANCED:
+      PAID_STRONG:
