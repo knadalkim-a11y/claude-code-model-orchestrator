@@ -1,0 +1,13 @@
+{
+  "id": "company-v1-orchestrator",
+  "name": "Company V1 Model Orchestrator",
+  "description": "Static role telemetry and runtime-only provider authentication for CCR.",
+  "module": "index.cjs",
+  "surfaces": ["gateway", "provider"],
+  "permissions": [
+    "trusted-code",
+    "gateway-request-transforms",
+    "core-provider-plugins",
+    "sqlite-store"
+  ]
+}

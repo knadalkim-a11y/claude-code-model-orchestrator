@@ -1,0 +1,60 @@
+version: 1
+synthetic: true
+
+# These two profiles intentionally use a deterministic local mock agent. They
+# exercise the runner without contacting CCR, Anthropic, or an internal API.
+# Copy this file to an untracked local dataset and replace command with the
+# structured argv required to launch each real profile.
+profiles:
+  baseline:
+    label: Synthetic baseline harness smoke
+    paid: false
+    estimated_max_paid_cost_per_task:
+    command:
+      argv:
+        - node
+        - mock-agent.mjs
+        - "{workspace}"
+        - "{prompt}"
+
+  v1:
+    label: Synthetic V1 harness smoke
+    paid: false
+    estimated_max_paid_cost_per_task:
+    command:
+      argv:
+        - node
+        - mock-agent.mjs
+        - "{workspace}"
+        - "{prompt}"
+
+tasks:
+  - task_id: synthetic-js-bugfix
+    type: bug_fix
+    fixture: ../fixtures/js-bugfix
+    prompt: Fix add() so it returns the arithmetic sum, then validate the repository.
+    setup_command:
+      argv:
+        - node
+        - scripts/setup.mjs
+    timeout_ms: 10000
+    expected_exit_code: 0
+    verification_commands:
+      build:
+        argv:
+          - node
+          - --check
+          - src/add.mjs
+      test:
+        argv:
+          - node
+          - --test
+          - test/add.test.mjs
+      lint:
+        argv:
+          - node
+          - scripts/lint.mjs
+      predefined:
+        argv:
+          - node
+          - scripts/verify.mjs

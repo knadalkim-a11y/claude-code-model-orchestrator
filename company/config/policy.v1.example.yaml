@@ -1,0 +1,56 @@
+version: 1
+
+roles:
+  LOCAL_FAST:
+    candidates:
+      - internal_gemma
+      - internal_glm
+
+  LOCAL_CODE:
+    candidates:
+      - internal_glm
+      - internal_gemma
+
+  PAID_BALANCED:
+    candidates:
+      - claude_sonnet
+
+  PAID_STRONG:
+    candidates:
+      - claude_opus
+
+static_profile:
+  id: company-v1-static
+  name: Company V1 Static
+  start_model: opusplan
+  tier_roles:
+    haiku: LOCAL_FAST
+    sonnet: LOCAL_CODE
+    opus: PAID_STRONG
+
+manual_profiles:
+  - id: company-force-local-glm
+    name: Company Force Local GLM
+    model: internal_glm
+  - id: company-force-local-gemma
+    name: Company Force Local Gemma
+    model: internal_gemma
+  - id: company-force-paid-sonnet
+    name: Company Force Paid Sonnet
+    model: claude_sonnet
+  - id: company-force-paid-opus
+    name: Company Force Paid Opus
+    model: claude_opus
+
+eval_profiles:
+  baseline:
+    id: company-baseline-sonnet-only
+    name: Company Baseline Sonnet Only
+    model: claude_sonnet
+  v1:
+    profile: company-v1-static
+
+# V1 deliberately has no model-rewrite Router rule and no fallback chain.
+# Recognized physical models selected with /model must remain authoritative.
+routing:
+  fallback: off

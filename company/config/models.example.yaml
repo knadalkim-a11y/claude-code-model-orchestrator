@@ -1,0 +1,49 @@
+version: 1
+
+# Provider credentials are never materialized into CCR's persistent config.
+# The company extension reads the named environment variable at runtime.
+providers:
+  internal:
+    ccr_name: Company Internal
+    protocol: openai_chat_completions
+    base_url_env: INTERNAL_LLM_BASE_URL
+    api_key_env: INTERNAL_LLM_API_KEY
+    auth: bearer
+    enabled: true
+
+  anthropic:
+    ccr_name: Anthropic Paid
+    protocol: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    auth: x-api-key
+    enabled: true
+
+models:
+  internal_glm:
+    provider: internal
+    model_id_env: INTERNAL_GLM_MODEL_ID
+    category: local
+    display_name: Internal GLM
+    enabled: true
+
+  internal_gemma:
+    provider: internal
+    model_id_env: INTERNAL_GEMMA_MODEL_ID
+    category: local
+    display_name: Internal Gemma
+    enabled: true
+
+  claude_sonnet:
+    provider: anthropic
+    model_id_env: ANTHROPIC_SONNET_MODEL_ID
+    category: paid
+    display_name: Claude Sonnet
+    enabled: true
+
+  claude_opus:
+    provider: anthropic
+    model_id_env: ANTHROPIC_OPUS_MODEL_ID
+    category: paid
+    display_name: Claude Opus
+    enabled: true

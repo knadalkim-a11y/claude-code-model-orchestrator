@@ -20,3 +20,9 @@ playwright-report
 blob-report
 .tmp
 .test-dist
+company/config/*.local.yaml
+company/eval/results/
+company/eval/datasets/*.local.yaml
+company/telemetry/*.jsonl
+company/telemetry/*.sqlite*
+company/.state/
