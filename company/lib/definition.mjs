@@ -67,6 +67,7 @@ export function materializeCompanyDefinition(definition, env = process.env, opti
       provider,
       selector: modelId ? `${provider.ccrName}/${modelId}` : undefined
     };
+    if (modelId) validateResolvedModelId(modelId, modelKey, model.model_id_env);
   }
 
   if (missing.size > 0) {
@@ -333,9 +334,23 @@ function resolveLiteralOrEnv(literal, envName, env, missing) {
 function validateResolvedUrl(value, providerKey, envName) {
   try {
     const url = new URL(value);
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new Error("unsafe URL");
+    if (
+      !/^https?:$/.test(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    ) {
+      throw new Error("unsafe URL");
+    }
   } catch {
     throw new CompanyConfigError(`Invalid URL in ${envName || `provider ${providerKey} base_url`}.`);
+  }
+}
+
+function validateResolvedModelId(value, modelKey, envName) {
+  if (!value || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new CompanyConfigError(`Invalid model ID in ${envName || `model ${modelKey}`}.`);
   }
 }
 

@@ -119,6 +119,21 @@ test("local endpoint and model literals are rejected", () => {
   );
 });
 
+test("resolved endpoint cannot carry credentials or query secrets", () => {
+  const definition = loadCompanyDefinition(paths);
+  assert.throws(
+    () => materializeCompanyDefinition(definition, {
+      ...env,
+      INTERNAL_LLM_BASE_URL: "https://example.invalid/v1?api_key=do-not-store"
+    }),
+    (error) => {
+      assert.match(error.message, /INTERNAL_LLM_BASE_URL/);
+      assert.equal(error.message.includes("do-not-store"), false);
+      return true;
+    }
+  );
+});
+
 test("setup parser rejects missing values and writer refuses SQLite state", () => {
   assert.throws(() => parseSetupArgs(["--models"]), /requires a path/);
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "company-setup-"));
