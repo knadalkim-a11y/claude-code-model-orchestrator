@@ -15,6 +15,7 @@ import {
   buildCcrLegacyConfig
 } from "../lib/compiler.mjs";
 import { parseSetupArgs, writeSetupConfig } from "../scripts/setup.mjs";
+import { resolveStartRequest } from "../scripts/start.mjs";
 
 const companyDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const paths = {
@@ -126,4 +127,20 @@ test("setup parser rejects missing values and writer refuses SQLite state", () =
     () => writeSetupConfig(path.join(temporary, "config.json"), {}),
     /will not overwrite/
   );
+});
+
+test("company start defaults static mode to opusplan and resolves force aliases", () => {
+  assert.deepEqual(resolveStartRequest([], {}), {
+    agentArgs: ["--model", "opusplan"],
+    profileId: "company-v1-static"
+  });
+  assert.deepEqual(resolveStartRequest(["--profile", "local-glm"], {}), {
+    agentArgs: [],
+    profileId: "company-force-local-glm"
+  });
+  assert.deepEqual(resolveStartRequest(["--", "--model", "opusplan"], { COMPANY_CCR_PROFILE: "v1" }), {
+    agentArgs: ["--model", "opusplan"],
+    profileId: "company-v1-static"
+  });
+  assert.throws(() => resolveStartRequest(["--profile", "unknown"], {}), /Unknown company profile/);
 });
